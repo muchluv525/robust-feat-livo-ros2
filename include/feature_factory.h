@@ -3,7 +3,7 @@
 
 #include <memory>
 #include <string>
-#include <ros/ros.h>
+#include <rclcpp/rclcpp.hpp>
 #include "feature_detector.h"
 
 namespace fast_livo2 {
@@ -34,7 +34,7 @@ public:
      * @return Unique pointer to the created detector
      */
     static std::unique_ptr<AbstractFeatureDetector> 
-    createDetector(FeatureType type, const ros::NodeHandle& nh);
+    createDetector(FeatureType type, rclcpp::Node& nh);
     
     /**
      * @brief Convert string to FeatureType enum
@@ -72,11 +72,11 @@ private:
      * @brief Create ORB detector with ROS parameters
      */
     static std::unique_ptr<AbstractFeatureDetector> 
-    createORBDetector(const ros::NodeHandle& nh);
+    createORBDetector(rclcpp::Node& nh);
     
-    static std::unique_ptr<AbstractFeatureDetector> createLightGlueDetector(const ros::NodeHandle& nh);
-    static std::unique_ptr<AbstractFeatureDetector> createSuperGlueDetector(const ros::NodeHandle& nh);
-    static std::unique_ptr<AbstractFeatureDetector> createXFeatDetector(const ros::NodeHandle& nh);
+    static std::unique_ptr<AbstractFeatureDetector> createLightGlueDetector(rclcpp::Node& nh);
+    static std::unique_ptr<AbstractFeatureDetector> createSuperGlueDetector(rclcpp::Node& nh);
+    static std::unique_ptr<AbstractFeatureDetector> createXFeatDetector(rclcpp::Node& nh);
 
 };
 

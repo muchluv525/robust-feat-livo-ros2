@@ -25,7 +25,7 @@ fast_livo2::FeatureType stringToFeatureType(const std::string& type_str) {
     else if (type_str == "XFEAT") return fast_livo2::FeatureType::XFEAT;
 
     else {
-        ROS_WARN("Unknown feature type: %s, defaulting to ORB", type_str.c_str());
+        RCLCPP_WARN(rclcpp::get_logger("fast_livo"), "Unknown feature type: %s, defaulting to ORB", type_str.c_str());
         return fast_livo2::FeatureType::ORB;
     }
 }
@@ -62,7 +62,7 @@ void VIOManager::setLidarToCameraExtrinsic(vector<double> &R, vector<double> &P)
   Pcl << VEC_FROM_ARRAY(P);
 }
 
-void VIOManager::initializeVIO()
+void VIOManager::initializeVIO(rclcpp::Node &nh)
 {
   visual_submap = new SubSparseMap;
 
@@ -90,17 +90,16 @@ void VIOManager::initializeVIO()
 
   // Feature detector initialization for Phase 1.3
   // Read feature type from ROS parameters
-  ros::NodeHandle nh("~");
   std::string feature_type_str;
-  nh.param<std::string>("feature_type", feature_type_str, "ORB");
-  nh.param<bool>("use_hybrid", use_hybrid_mode_, true);
-  nh.param<bool>("pnp_ransac/enable", pnp_en_, false);
-  nh.param<double>("pnp_ransac/reproj_px", pnp_reproj_px_, 3.0);
-  nh.param<double>("pnp_ransac/gate_px", pnp_gate_px_, 20.0);
-  nh.param<int>("pnp_ransac/min_inliers", pnp_min_inliers_, 12);
-  ROS_INFO("[VIO] PnP+RANSAC match verification: %s (reproj %.1f px, gate %.1f px, min inliers %d)",
+  fast_livo::parameter<std::string>(nh, "feature_type", feature_type_str, "ORB");
+  fast_livo::parameter<bool>(nh, "use_hybrid", use_hybrid_mode_, true);
+  fast_livo::parameter<bool>(nh, "pnp_ransac.enable", pnp_en_, false);
+  fast_livo::parameter<double>(nh, "pnp_ransac.reproj_px", pnp_reproj_px_, 3.0);
+  fast_livo::parameter<double>(nh, "pnp_ransac.gate_px", pnp_gate_px_, 20.0);
+  fast_livo::parameter<int>(nh, "pnp_ransac.min_inliers", pnp_min_inliers_, 12);
+  RCLCPP_INFO(rclcpp::get_logger("fast_livo"), "[VIO] PnP+RANSAC match verification: %s (reproj %.1f px, gate %.1f px, min inliers %d)",
            pnp_en_ ? "on" : "off", pnp_reproj_px_, pnp_gate_px_, pnp_min_inliers_);
-  nh.param<bool>("desc_anchor/strict", desc_strict_, false);
+  fast_livo::parameter<bool>(nh, "desc_anchor.strict", desc_strict_, false);
 
   // Create appropriate detector
   if (use_hybrid_mode_) {
@@ -113,7 +112,7 @@ void VIOManager::initializeVIO()
               use_hybrid_mode_ ? "Hybrid" : "Direct",
               feature_detector_->getFeatureType().c_str());
       } else {
-        ROS_ERROR("Failed to create feature detector, falling back to direct mode");
+        RCLCPP_ERROR(rclcpp::get_logger("fast_livo"), "Failed to create feature detector, falling back to direct mode");
         use_hybrid_mode_ = false;
       }
     } else {
@@ -123,7 +122,7 @@ void VIOManager::initializeVIO()
               use_hybrid_mode_ ? "Hybrid" : "Direct",
               feature_detector_->getFeatureType().c_str());
       } else {
-        ROS_ERROR("Failed to create feature detector, falling back to direct mode");
+        RCLCPP_ERROR(rclcpp::get_logger("fast_livo"), "Failed to create feature detector, falling back to direct mode");
         use_hybrid_mode_ = false;
       }
 
@@ -196,11 +195,11 @@ void VIOManager::initializeVIO()
   if(colmap_output_en)
   {
     pinhole_cam = dynamic_cast<vk::PinholeCamera*>(cam);
-    fout_colmap.open(DEBUG_FILE_DIR("Colmap/sparse/0/images.txt"), ios::out);
+    fout_colmap.open(output_directory + "/Colmap/sparse/0/images.txt", ios::out);
     fout_colmap << "# Image list with two lines of data per image:\n";
     fout_colmap << "#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME\n";
     fout_colmap << "#   POINTS2D[] as (X, Y, POINT3D_ID)\n";
-    fout_camera.open(DEBUG_FILE_DIR("Colmap/sparse/0/cameras.txt"), ios::out);
+    fout_camera.open(output_directory + "/Colmap/sparse/0/cameras.txt", ios::out);
     fout_camera << "# Camera list with one line of data per camera:\n";
     fout_camera << "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n";
     fout_camera << "1 PINHOLE " << width << " " << height << " "
@@ -228,7 +227,6 @@ void VIOManager::initializeVIO()
 
 
   // Log vio
-  std::string pkg = ros::package::getPath("fast_livo");
   // std::string path = pkg + "/Log/vio_result" + vio_logfilename;
 
 
@@ -236,7 +234,7 @@ void VIOManager::initializeVIO()
 
   if (!vio_log_.is_open() || !vio_log_.good())
   {
-    ROS_ERROR("Failed to open VIO log: %s", vio_logfilepath.c_str());
+    RCLCPP_ERROR(rclcpp::get_logger("fast_livo"), "Failed to open VIO log: %s", vio_logfilepath.c_str());
     return;
   }
   vio_log_ << "SparseMapSize,"
@@ -2282,7 +2280,7 @@ void VIOManager::projectPatchFromRefToCur(const unordered_map<VOXEL_LOCATION, Vo
   // if(new_frame_->id_ != 2) return; //124
 
   int patch_size = 25;
-  string dir = string(ROOT_DIR) + "Log/ref_cur_combine/";
+  string dir = output_directory + "/ref_cur_combine/";
 
   cv::Mat result = cv::Mat::zeros(height, width, CV_8UC1);
   cv::Mat result_normal = cv::Mat::zeros(height, width, CV_8UC1);
@@ -2782,7 +2780,7 @@ void VIOManager::updateState(cv::Mat img, int level)
 
       vector<float> P = visual_submap->warp_patch[i];
       double inv_ref_expo = visual_submap->inv_expo_list[i];
-      // ROS_ERROR("inv_ref_expo: %.3lf, state->inv_expo_time: %.3lf\n", inv_ref_expo, state->inv_expo_time);
+      // RCLCPP_ERROR(rclcpp::get_logger("fast_livo"), "inv_ref_expo: %.3lf, state->inv_expo_time: %.3lf\n", inv_ref_expo, state->inv_expo_time);
 
       for (int x = 0; x < patch_size; x++)
       {
@@ -2902,7 +2900,7 @@ void VIOManager::updateState(cv::Mat img, int level)
 
     if (iteration == max_iterations || EKF_end) break;
   }
-  if (state->inv_expo_time < 0.0)  {ROS_ERROR("reset expo time!!!!!!!!!!\n"); state->inv_expo_time = 0.0;}
+  if (state->inv_expo_time < 0.0)  {RCLCPP_ERROR(rclcpp::get_logger("fast_livo"), "reset expo time!!!!!!!!!!\n"); state->inv_expo_time = 0.0;}
 }
 
 void VIOManager::updateFrameState(StatesGroup state)
@@ -3003,7 +3001,7 @@ void VIOManager::dumpDataForColmap()
   std::ostringstream ss;
   ss << std::setw(5) << std::setfill('0') << cnt;
   std::string cnt_str = ss.str();
-  std::string image_path = std::string(ROOT_DIR) + "Log/Colmap/images/" + cnt_str + ".png";
+  std::string image_path = output_directory + "/Colmap/images/" + cnt_str + ".png";
   
   cv::Mat img_rgb_undistort;
   pinhole_cam->undistortImage(img_rgb, img_rgb_undistort);
@@ -3068,7 +3066,7 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unor
 
 
       size_t n = current_keypoints_.size();
-      double t = ros::Time::now().toSec();
+      double t = rclcpp::Clock().now().seconds();
       // vio_log_
       //   << t << "," << n << "\n";
       // vio_log_.flush();
@@ -3161,8 +3159,8 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unor
 
   if(use_hybrid_mode_){
     printf("\033[1;95m| %-29s | %-27zu |\033[0m\n", "Feature num", current_keypoints_.size());
-    printf("\033[1;95m| %-29s | %-27zu |\033[0m\n", "Initial matching num", current_match_num);
-    printf("\033[1;95m| %-29s | %-27zu |\033[0m\n", "Good matching num", current_good_match_num);
+    printf("\033[1;95m| %-29s | %-27d |\033[0m\n", "Initial matching num", current_match_num);
+    printf("\033[1;95m| %-29s | %-27d |\033[0m\n", "Good matching num", current_good_match_num);
     printf("\033[1;95m| %-29s | %-27zu |\033[0m\n", "Visual submap size", visual_submap->voxel_points.size());
     printf("\033[1;34m+-------------------------------------------------------------+\033[0m\n");
   }

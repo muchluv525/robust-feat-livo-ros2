@@ -30,43 +30,65 @@ It is built on [FAST-LIVO2](https://github.com/hku-mars/FAST-LIVO2) and replaces
 The LiDAR update and the voxel map settings are the same for every method.
 
 
-## 2. Environment
+## ROS 2 environment
 
-### Docker (Recommended)
+This port targets ROS 2 Humble on Ubuntu 22.04. The package and executable are
+`fast_livo` and `fastlivo_mapping`. Livox bags use
+`livox_ros_driver2/msg/CustomMsg`. The existing PointCloud2 LiDAR modes use
+`sensor_msgs/msg/PointCloud2`.
 
-```bash
-mkdir -p ~/catkin_ws/src && cd ~/catkin_ws/src
-git clone https://github.com/xuankuzcr/rpg_vikit.git
-git clone https://github.com/cocel-postech/RobustFeat-LIVO.git
-
-docker pull eunseon02/robustfeat-livo:1.0
-./RobustFeat-LIVO/docker/run_container.sh ~/catkin_ws /path/to/dataset
-```
-
-`run_container.sh` creates the container `robustfeat_livo` with the workspace mounted at `/root/catkin_ws` and the dataset at `/data`, and opens a shell in it.
-
-The image contains:
-
-- Ubuntu 20.04, ROS Noetic (OpenCV 4.2, Eigen 3.3.7, PCL 1.10)
-- CUDA 12.1, cuDNN 8.9.0
-- ONNX Runtime 1.19.2
-- [Sophus](https://github.com/strasdat/Sophus) (commit `a621ff`)
-
-The results were obtained in this environment on an Intel Core i9-10900 and an NVIDIA RTX 4090.
-## 3. Build
-
-Inside the container:
+Install the [ROS 2 Humble desktop distribution](https://docs.ros.org/en/humble/Installation/Ubuntu-Install-Debs.html)
+and the ROS 2 version of [Livox ROS Driver 2](https://github.com/Livox-SDK/livox_ros_driver2).
+Build and source the Livox package before building RobustFeat-LIVO. Additional
+system dependencies for the mapper are available through apt.
 
 ```bash
-cd ~/catkin_ws
-catkin_make
-source ~/catkin_ws/devel/setup.bash
+sudo apt install python3-colcon-common-extensions python3-yaml libeigen3-dev \
+  libopencv-dev libpcl-dev libboost-thread-dev ros-humble-cv-bridge \
+  ros-humble-pcl-conversions ros-humble-tf2-ros ros-humble-rosbag2
 ```
 
-## 4. Model weights
+## Build
 
-The ONNX models are not stored in this repository. Download `weights.zip` from
-[OneDrive](https://postechackr-my.sharepoint.com/:u:/r/personal/eunseon103_postech_ac_kr/_layouts/15/onedrive.aspx?id=%2Fpersonal%2Feunseon103%5Fpostech%5Fac%5Fkr%2FDocuments%2Fweights%2Ezip&parent=%2Fpersonal%2Feunseon103%5Fpostech%5Fac%5Fkr%2FDocuments&share=cQrwHDSATKXcRYkp1nMXVlYlEgUD3u6luzt2O%2DDAGqnCdWw1TA) and extract it into `weights/`:
+The camera models and geometry use the same pinned Vikit and Sophus sources as
+the upstream mapper. Keep those checkouts outside the ROS 2 workspace's `src`
+directory because their original manifests target ROS 1.
+
+```bash
+mkdir -p ~/robustfeat_ws/src ~/robustfeat_deps
+git clone https://github.com/muchluv525/robust-feat-livo-ros2.git \
+  ~/robustfeat_ws/src/robust-feat-livo-ros2
+git clone https://github.com/xuankuzcr/rpg_vikit.git ~/robustfeat_deps/rpg_vikit
+git -C ~/robustfeat_deps/rpg_vikit checkout 6c886c8e5d83997806e00294826d528cea3581dd
+git clone https://github.com/strasdat/Sophus.git ~/robustfeat_deps/Sophus
+git -C ~/robustfeat_deps/Sophus checkout a621ff2e
+```
+
+Download and unpack the [ONNX Runtime C/C++ release](https://github.com/microsoft/onnxruntime/releases/tag/v1.20.1)
+for your architecture. The examples use the CPU release. For CUDA, install the
+GPU release and its matching CUDA and cuDNN runtime libraries, then select
+`device:=cuda` when launching.
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/livox_ws/install/setup.bash
+cd ~/robustfeat_ws
+colcon build --packages-select fast_livo --cmake-args \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DVIKIT_SOURCE_DIR="$HOME/robustfeat_deps/rpg_vikit" \
+  -DSOPHUS_SOURCE_DIR="$HOME/robustfeat_deps/Sophus" \
+  -DONNXRUNTIME_ROOT="$HOME/robustfeat_deps/onnxruntime-linux-x64-1.20.1"
+source install/setup.bash
+```
+
+## Model weights
+
+The ONNX models are distributed separately. Download `weights.zip` from
+[the upstream release location](https://postechackr-my.sharepoint.com/:u:/r/personal/eunseon103_postech_ac_kr/_layouts/15/onedrive.aspx?id=%2Fpersonal%2Feunseon103%5Fpostech%5Fac%5Fkr%2FDocuments%2Fweights%2Ezip&parent=%2Fpersonal%2Feunseon103%5Fpostech%5Fac%5Fkr%2FDocuments&share=cQrwHDSATKXcRYkp1nMXVlYlEgUD3u6luzt2O%2DDAGqnCdWw1TA).
+Extract the files into `weights/` under the directory passed as `model_root`.
+If `weights/` is present in the source checkout when building, the files are
+also installed under the package share directory, which is the default model root.
+Direct and ORB run without model files.
 
 | File | Used by |
 |---|---|
@@ -74,9 +96,39 @@ The ONNX models are not stored in this repository. Download `weights.zip` from
 | `superpoint.onnx`, `lightglue.onnx` | SuperPoint + LightGlue |
 | `superpoint.onnx`, `superglue.onnx` | SuperPoint + SuperGlue |
 
-The model paths in `config/features/*.yaml` are relative to the package root.
+## Run
 
-## 5. Run
+Pass the dataset, camera, and frontend YAMLs to the launch file. Paths may be
+absolute or relative to the installed `config/` directory. The launch file
+also accepts `output_directory`, `seq_name`, `pose_output` and `rviz`. For
+live sensors, leave `use_sim_time` at its default of `false`.
+
+```bash
+ros2 launch fast_livo mapping.launch.py \
+  dataset_cfg:=/absolute/path/to/dataset.yaml \
+  camera_cfg:=/absolute/path/to/camera.yaml \
+  feature_cfg:=features/superpoint_superglue.yaml \
+  model_root:=/absolute/path/to/model-root device:=cpu \
+  seq_name:=run_superglue output_directory:=./Log use_sim_time:=true rviz:=true
+```
+
+In a second terminal, source the workspace and play the ROS 2 bag with the
+simulation clock.
+
+```bash
+source ~/robustfeat_ws/install/setup.bash
+ros2 bag play /absolute/path/to/rosbag2_recording --clock 40
+```
+
+Set `common.img_topic`, `common.lid_topic` and `common.imu_topic` in the dataset
+YAML to match the bag or driver. An image topic ending in `/compressed` is
+decoded as `sensor_msgs/msg/CompressedImage`. For other topic names,
+`common.image_transport` can explicitly select `raw` or `compressed`.
+The mapper publishes `/path`, `/aft_mapped_to_init`, `/cloud_registered`,
+`/rgb_img` and the `camera_init` to `aft_mapped` TF transform. With pose output
+enabled, the mapper also writes a TUM trajectory and a visual timing CSV under
+`output_directory`. For PCD export, configure the `pcd_save` section of the
+dataset YAML and let the node shut down with Ctrl+C.
 
 | Dataset | Sequence | `dataset_cfg` | `camera_cfg` |
 |---|---|---|---|
@@ -85,65 +137,24 @@ The model paths in `config/features/*.yaml` are relative to the package root.
 | [NarrowWide](https://github.com/cocel-postech/NarrowWide) | Tracked-01 | `narrowwide/narrowwide_tracked.yaml` | `narrowwide/camera_narrowwide_tracked.yaml` |
 | [NarrowWide](https://github.com/cocel-postech/NarrowWide) | Handheld-B-01 | `narrowwide/narrowwide_handheld_b.yaml` | `narrowwide/camera_narrowwide_handheld_b.yaml` |
 
-All paths are relative to `config/`.
-
-### SubT-MRS
-
-The bags are played as downloaded.
-
-```bash
-mkdir -p Log/cave2
-
-roslaunch fast_livo mapping.launch \
-    dataset_cfg:=subtmrs/subtmrs_cave02.yaml \
-    camera_cfg:=subtmrs/camera_subtmrs_cave.yaml \
-    feature_cfg:=features/xfeat.yaml \
-    seq_name:=cave2_xfeat rviz:=true
-
-rosbag play --clock --queue=1000000 -d 2 cave02.bag
-```
-
-### NarrowWide
-
-The bags store the camera as JPEG (`/camera/image_color/compressed`), while the calibration is given for half resolution.
-Convert each bag once; the script decodes the images, resizes them by 0.5 and copies the LiDAR and IMU messages unchanged.
-For Tracked-01, the last argument `2` also keeps every second image (30 Hz to 15 Hz):
-
-```bash
-python3 scripts/prepare_narrowwide_handheld_b.py tracked-01.bag tracked-01_fastlivo.bag 2
-```
-
-Then run on the converted bag:
-
-```bash
-mkdir -p Log/tracked01
-
-roslaunch fast_livo mapping.launch \
-    dataset_cfg:=narrowwide/narrowwide_tracked.yaml \
-    camera_cfg:=narrowwide/camera_narrowwide_tracked.yaml \
-    feature_cfg:=features/xfeat.yaml \
-    seq_name:=tracked01_xfeat rviz:=true
-
-rosbag play --clock --queue=1000000 -d 2 tracked-01_fastlivo.bag
-```
-
-`narrowwide_tracked.yaml` uses `img_point_cov: 10000` and `outlier_threshold: 500` instead of the FAST-LIVO2 defaults (100 and 1000). Its LiDAR, IMU and voxel map values follow GenZ-LIO (`mid70_tracked_01.yaml`).
-
-For Handheld-B-01, convert without the last argument (`python3 scripts/prepare_narrowwide_handheld_b.py handheld-B-01.bag handheld-B-01_fastlivo.bag`) and use `narrowwide/narrowwide_handheld_b.yaml` and `narrowwide/camera_narrowwide_handheld_b.yaml` (`img_point_cov: 1000`, `outlier_threshold: 300`).
-
-To run another method, change `feature_cfg`.
-Start a fresh `roscore` for every run, since parameters of the previous feature config would remain.
+For a dataset supplied as a ROS 1 `.bag`, convert it to ROS 2 first and use the
+Livox ROS Driver 2 type for Livox custom messages. The legacy
+`scripts/prepare_narrowwide_handheld_b.py` script can prepare the original
+NarrowWide ROS 1 inputs before conversion. Its camera stream is decoded and
+resized to match the supplied calibration.
 
 ### Evaluation
 
-The estimated trajectory is written in TUM format to `Log/<dir>/<seq_name>.txt`, e.g. `Log/cave2/cave2_xfeat.txt`.
-Compare it with the ground truth of the dataset in TUM format (here `cave02_gt.tum`), for example with [evo](https://github.com/MichaelGrupp/evo):
+The estimated poses use TUM format. For example, after launching with
+`seq_name:=cave02_orb`, compare the trajectory with the ground truth using
+[evo](https://github.com/MichaelGrupp/evo).
 
 ```bash
-evo_ape tum cave02_gt.tum Log/cave2/cave2_xfeat.txt -a
+evo_ape tum cave02_gt.tum Log/cave02/cave02_orb.txt -a
 ```
 
-## 6. Citation
+
+## Citation
 
 If you use this code, please cite our paper:
 
@@ -170,7 +181,7 @@ This work is built on FAST-LIVO2:
 }
 ```
 
-## 7. License
+## License
 
 RobustFeat-LIVO is released under the [GNU General Public License v2.0](LICENSE). It is built on [FAST-LIVO2](https://github.com/hku-mars/FAST-LIVO2), which is GPL-2.0 licensed. The ONNX inference code is adapted from [LightGlue-OnnxRunner](https://github.com/letterso/LightGlue-OnnxRunner), and the model weights of [XFeat](https://github.com/verlab/accelerated_features), [SuperPoint](https://github.com/magicleap/SuperPointPretrainedNetwork), [SuperGlue](https://github.com/magicleap/SuperGluePretrainedNetwork) and [LightGlue](https://github.com/cvg/LightGlue) are distributed separately and keep their own licenses; the SuperPoint and SuperGlue weights are for non-commercial research use only.
 

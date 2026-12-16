@@ -24,7 +24,6 @@ which is included as part of this source code package.
 #include <vikit/robust_cost.h>
 #include <vikit/vision.h>
 #include <vikit/pinhole_camera.h>
-#include <ros/package.h>
 
 #include "feature_detector.h"
 #include "feature_factory.h"
@@ -145,6 +144,7 @@ public:
 
   std::ofstream vio_log_;
   string vio_logfilepath;
+  std::string output_directory;
   int current_match_num = 0;
   int current_good_match_num = 0;
   int map_descriptor_size = 0;
@@ -177,7 +177,7 @@ public:
   void generateVisualMapPoints(cv::Mat img, vector<pointWithVar> &pg);
   void setImuToLidarExtrinsic(const V3D &transl, const M3D &rot);
   void setLidarToCameraExtrinsic(vector<double> &R, vector<double> &P);
-  void initializeVIO();
+  void initializeVIO(rclcpp::Node &nh);
   void getImagePatch(cv::Mat img, V2D pc, float *patch_tmp, int level);
   void computeProjectionJacobian(V3D p, MD(2, 3) & J);
   void computeJacobianAndUpdateEKF(cv::Mat img);

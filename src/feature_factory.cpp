@@ -4,16 +4,25 @@
 #include "lightglue_detector.h"
 #include "superglue_detector.h"
 #include "xfeat_detector.h"
+#include "ros2_parameters.h"
+#include <ament_index_cpp/get_package_share_directory.hpp>
+#include <filesystem>
 #include <stdexcept>
 #include <algorithm>
 
-// model paths relative to the package root
-static std::string resolvePath(const std::string &p) { return (!p.empty() && p[0] != '/') ? std::string(ROOT_DIR) + p : p; }
+static std::string resolvePath(rclcpp::Node &node, const std::string &value)
+{
+    const std::filesystem::path path(value);
+    if (path.is_absolute() || path.empty()) return value;
+    const auto root = fast_livo::parameter<std::string>(
+        node, "model_root", ament_index_cpp::get_package_share_directory("fast_livo"));
+    return (std::filesystem::path(root) / path).string();
+}
 
 namespace fast_livo2 {
 
 std::unique_ptr<AbstractFeatureDetector> 
-FeatureFactory::createDetector(FeatureType type, const ros::NodeHandle& nh) {
+FeatureFactory::createDetector(FeatureType type, rclcpp::Node& nh) {
     switch (type) {
         case FeatureType::ORB:
             return createORBDetector(nh);
@@ -103,18 +112,18 @@ std::vector<std::string> FeatureFactory::getAvailableFeatureTypes() {
 }
 
 std::unique_ptr<AbstractFeatureDetector> 
-FeatureFactory::createORBDetector(const ros::NodeHandle& nh) {
+FeatureFactory::createORBDetector(rclcpp::Node& nh) {
     // Read ORB parameters from ROS
-    int nfeatures = nh.param<int>("orb/nfeatures", 1000);
-    float scale_factor = nh.param<float>("orb/scale_factor", 1.2f);
-    int nlevels = nh.param<int>("orb/nlevels", 8);
-    int edge_threshold = nh.param<int>("orb/edge_threshold", 31);
-    int first_level = nh.param<int>("orb/first_level", 0);
-    int WTA_K = nh.param<int>("orb/WTA_K", 2);
-    int score_type = nh.param<int>("orb/score_type", cv::ORB::HARRIS_SCORE);
-    int patch_size = nh.param<int>("orb/patch_size", 31);
-    int fast_threshold = nh.param<int>("orb/fast_threshold", 20);
-    bool end2end = nh.param<bool>("lightglue/end2end", false);
+    int nfeatures = fast_livo::parameter<int>(nh, "orb.nfeatures", 1000);
+    float scale_factor = fast_livo::parameter<float>(nh, "orb.scale_factor", 1.2f);
+    int nlevels = fast_livo::parameter<int>(nh, "orb.nlevels", 8);
+    int edge_threshold = fast_livo::parameter<int>(nh, "orb.edge_threshold", 31);
+    int first_level = fast_livo::parameter<int>(nh, "orb.first_level", 0);
+    int WTA_K = fast_livo::parameter<int>(nh, "orb.WTA_K", 2);
+    int score_type = fast_livo::parameter<int>(nh, "orb.score_type", cv::ORB::HARRIS_SCORE);
+    int patch_size = fast_livo::parameter<int>(nh, "orb.patch_size", 31);
+    int fast_threshold = fast_livo::parameter<int>(nh, "orb.fast_threshold", 20);
+    bool end2end = fast_livo::parameter<bool>(nh, "lightglue.end2end", false);
 
     return std::make_unique<ORBDetector>(
         nfeatures, scale_factor, nlevels, edge_threshold,
@@ -124,17 +133,17 @@ FeatureFactory::createORBDetector(const ros::NodeHandle& nh) {
 }
 
 std::unique_ptr<AbstractFeatureDetector>
-FeatureFactory::createLightGlueDetector(const ros::NodeHandle& nh) {
-    std::string extractor_path = resolvePath(nh.param<std::string>("lightglue/extractor_path", "/root/onnx_runtime_cpp/superpoint.onnx"));
-    std::string lightglue_path = resolvePath(nh.param<std::string>("lightglue/lightglue_path", "/root/onnx_runtime_cpp/superpoint_lightglue.trt.onnx"));
-    std::string extractor_type = nh.param<std::string>("lightglue/extractor_type", "superpoint");
-    std::string device = nh.param<std::string>("lightglue/device", "cpu");
-    bool end2end = nh.param<bool>("lightglue/end2end", false);
-    int image_size = nh.param<int>("lightglue/image_size", 512);
-    int border_remove = nh.param<int>("lightglue/border_remove", 4);
-    float confidence_thresh = nh.param<float>("lightglue/confidence_thresh", 0.015f);
-    int dist_thresh = nh.param<int>("lightglue/dist_thresh", 2);
-    float match_threshold = nh.param<float>("lightglue/match_threshold", 0.1f);
+FeatureFactory::createLightGlueDetector(rclcpp::Node& nh) {
+    std::string extractor_path = resolvePath(nh, fast_livo::parameter<std::string>(nh, "lightglue.extractor_path", "weights/superpoint.onnx"));
+    std::string lightglue_path = resolvePath(nh, fast_livo::parameter<std::string>(nh, "lightglue.lightglue_path", "weights/lightglue.onnx"));
+    std::string extractor_type = fast_livo::parameter<std::string>(nh, "lightglue.extractor_type", "superpoint");
+    std::string device = fast_livo::parameter<std::string>(nh, "lightglue.device", "cpu");
+    bool end2end = fast_livo::parameter<bool>(nh, "lightglue.end2end", false);
+    int image_size = fast_livo::parameter<int>(nh, "lightglue.image_size", 512);
+    int border_remove = fast_livo::parameter<int>(nh, "lightglue.border_remove", 4);
+    float confidence_thresh = fast_livo::parameter<float>(nh, "lightglue.confidence_thresh", 0.015f);
+    int dist_thresh = fast_livo::parameter<int>(nh, "lightglue.dist_thresh", 2);
+    float match_threshold = fast_livo::parameter<float>(nh, "lightglue.match_threshold", 0.1f);
 
     return std::make_unique<LightGlueDetector>(
         extractor_path,
@@ -151,15 +160,15 @@ FeatureFactory::createLightGlueDetector(const ros::NodeHandle& nh) {
 }
 
 std::unique_ptr<AbstractFeatureDetector>
-FeatureFactory::createSuperGlueDetector(const ros::NodeHandle& nh) {
-    std::string superpoint_path = resolvePath(nh.param<std::string>("superglue/superpoint_path", "/root/onnx_runtime_cpp/super_point.onnx"));
-    std::string superglue_path = resolvePath(nh.param<std::string>("superglue/superglue_path", "/root/onnx_runtime_cpp/super_glue.onnx"));
-    std::string device = nh.param<std::string>("superglue/device", "cpu");
-    bool end2end = nh.param<bool>("superglue/end2end", false);
-    int border_remove = nh.param<int>("superglue/border_remove", 4);
-    float confidence_thresh = nh.param<float>("superglue/confidence_thresh", 0.015f);
-    int dist_thresh = nh.param<int>("superglue/dist_thresh", 2);
-    float match_threshold = nh.param<float>("superglue/match_threshold", 0.1f);
+FeatureFactory::createSuperGlueDetector(rclcpp::Node& nh) {
+    std::string superpoint_path = resolvePath(nh, fast_livo::parameter<std::string>(nh, "superglue.superpoint_path", "weights/superpoint.onnx"));
+    std::string superglue_path = resolvePath(nh, fast_livo::parameter<std::string>(nh, "superglue.superglue_path", "weights/superglue.onnx"));
+    std::string device = fast_livo::parameter<std::string>(nh, "superglue.device", "cpu");
+    bool end2end = fast_livo::parameter<bool>(nh, "superglue.end2end", false);
+    int border_remove = fast_livo::parameter<int>(nh, "superglue.border_remove", 4);
+    float confidence_thresh = fast_livo::parameter<float>(nh, "superglue.confidence_thresh", 0.015f);
+    int dist_thresh = fast_livo::parameter<int>(nh, "superglue.dist_thresh", 2);
+    float match_threshold = fast_livo::parameter<float>(nh, "superglue.match_threshold", 0.1f);
 
     return std::make_unique<SuperGlueDetector>(
         superpoint_path,
@@ -174,14 +183,14 @@ FeatureFactory::createSuperGlueDetector(const ros::NodeHandle& nh) {
 }
 
 std::unique_ptr<AbstractFeatureDetector>
-FeatureFactory::createXFeatDetector(const ros::NodeHandle& nh) {
-    std::string xfeat_extractor_path = resolvePath(nh.param<std::string>("xfeat/extractor_path", "/root/onnx_runtime_cpp/xfeat.onnx"));
-    std::string xfeat_matcher_path = resolvePath(nh.param<std::string>("xfeat/matcher_path", "/root/onnx_runtime_cpp/xfeat_matcher.onnx"));
-    std::string device = nh.param<std::string>("xfeat/device", "cpu");
-    int border_remove = nh.param<int>("xfeat/border_remove", 4);
-    float confidence_thresh = nh.param<float>("xfeat/confidence_thresh", 0.015f);
-    int dist_thresh = nh.param<int>("xfeat/dist_thresh", 2);
-    float match_threshold = nh.param<float>("xfeat/match_threshold", 0.1f);
+FeatureFactory::createXFeatDetector(rclcpp::Node& nh) {
+    std::string xfeat_extractor_path = resolvePath(nh, fast_livo::parameter<std::string>(nh, "xfeat.extractor_path", "weights/xfeat.onnx"));
+    std::string xfeat_matcher_path = resolvePath(nh, fast_livo::parameter<std::string>(nh, "xfeat.matcher_path", "weights/xfeat_matcher.onnx"));
+    std::string device = fast_livo::parameter<std::string>(nh, "xfeat.device", "cpu");
+    int border_remove = fast_livo::parameter<int>(nh, "xfeat.border_remove", 4);
+    float confidence_thresh = fast_livo::parameter<float>(nh, "xfeat.confidence_thresh", 0.015f);
+    int dist_thresh = fast_livo::parameter<int>(nh, "xfeat.dist_thresh", 2);
+    float match_threshold = fast_livo::parameter<float>(nh, "xfeat.match_threshold", 0.1f);
 
     auto det = std::make_unique<XFeatDetector>(
         xfeat_extractor_path,
@@ -191,12 +200,12 @@ FeatureFactory::createXFeatDetector(const ros::NodeHandle& nh) {
         confidence_thresh,
         dist_thresh,
         match_threshold,
-        nh.param<int>("xfeat/input_width", 640),
-        nh.param<int>("xfeat/input_height", 480)
+        fast_livo::parameter<int>(nh, "xfeat.input_width", 640),
+        fast_livo::parameter<int>(nh, "xfeat.input_height", 480)
     );
-    det->setMinCossim(nh.param<float>("xfeat/min_cossim", 0.82f));
-    det->setTopK(nh.param<int>("xfeat/top_k", 0));
+    det->setMinCossim(fast_livo::parameter<float>(nh, "xfeat.min_cossim", 0.82f));
+    det->setTopK(fast_livo::parameter<int>(nh, "xfeat.top_k", 0));
     return det;
 }
 
-} // namespace fast_livo2 
+} // namespace fast_livo2

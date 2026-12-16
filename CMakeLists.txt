@@ -1,227 +1,97 @@
-cmake_minimum_required(VERSION 2.8.3)
-project(fast_livo)
-
-include_directories(
-  ${catkin_INCLUDE_DIRS}
-)
-
-
-set(CMAKE_BUILD_TYPE "Release")
-message(STATUS "Build Type: ${CMAKE_BUILD_TYPE}")
-set(CMAKE_SHARED_LINKER_FLAGS "-g")
-
-# set(CMAKE_BUILD_TYPE Debug CACHE STRING "" FORCE)
-# add_compile_options(-g)
-# set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -g")
-
+cmake_minimum_required(VERSION 3.16)
+project(fast_livo VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Set common compile options
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread -fexceptions")
-
-# Specific settings for Debug build
-set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O0 -g")
-
-# Detect CPU architecture
-message(STATUS "Current CPU architecture: ${CMAKE_SYSTEM_PROCESSOR}")
-
-# Specific settings for Release build
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|aarch64|ARM|AARCH64)")
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
-    # 64-bit ARM optimizations (e.g., RK3588 and Jetson Orin NX)
-    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -mcpu=native -mtune=native -ffast-math")
-    message(STATUS "Using 64-bit ARM optimizations: -O3 -mcpu=native -mtune=native -ffast-math")
-  else()
-    # 32-bit ARM optimizations with NEON support
-    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -mcpu=native -mtune=native -mfpu=neon -ffast-math")
-    message(STATUS "Using 32-bit ARM optimizations: -O3 -mcpu=native -mtune=native -mfpu=neon -ffast-math")
-  endif()
-  add_definitions(-DARM_ARCH)
-else()
-  # x86-64 (Intel/AMD) optimizations
-  set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -march=native -mtune=native -funroll-loops") #-flto
-  message(STATUS "Using general x86 optimizations: -O3 -march=native -mtune=native -funroll-loops") 
-  add_definitions(-DX86_ARCH)
-endif()
-
-# Define project root directory
-add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
-
-# Detect CPU core count for potential multithreading optimization
-include(ProcessorCount)
-ProcessorCount(N)
-message(STATUS "Processor count: ${N}")
-
-# Set the number of cores for multithreading
-if(N GREATER 4)
-  math(EXPR PROC_NUM "4")
-  add_definitions(-DMP_EN -DMP_PROC_NUM=${PROC_NUM})
-  message(STATUS "Multithreading enabled. Cores: ${PROC_NUM}")
-elseif(N GREATER 1)
-  math(EXPR PROC_NUM "${N}")
-  add_definitions(-DMP_EN -DMP_PROC_NUM=${PROC_NUM})
-  message(STATUS "Multithreading enabled. Cores: ${PROC_NUM}")
-else()
-  add_definitions(-DMP_PROC_NUM=1)
-  message(STATUS "Single core detected. Multithreading disabled.")
-endif()
-
-# Check for OpenMP support
-find_package(OpenMP QUIET)
-if(OpenMP_CXX_FOUND)
-  message(STATUS "OpenMP found")
-  add_compile_options(${OpenMP_CXX_FLAGS})
-else()
-  message(STATUS "OpenMP not found, proceeding without it")
-endif()
-
-# Check for mimalloc support
-find_package(mimalloc QUIET)
-if(mimalloc_FOUND)
-  message(STATUS "mimalloc found")
-else()
-  message(STATUS "mimalloc not found, proceeding without it")
-endif()
-
-# Find catkin and required dependencies
-find_package(catkin REQUIRED COMPONENTS
-  geometry_msgs
-  nav_msgs
-  sensor_msgs
-  roscpp
-  rospy
-  std_msgs
-  pcl_ros
-  tf
-  message_generation
-  eigen_conversions
-  vikit_common
-  vikit_ros
-  cv_bridge
-  image_transport
-  roslib
-)
-
+find_package(ament_cmake REQUIRED)
+find_package(ament_index_cpp REQUIRED)
+find_package(cv_bridge REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(livox_ros_driver2 REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(pcl_conversions REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
-find_package(PCL REQUIRED)
 find_package(OpenCV REQUIRED)
-find_package(Sophus REQUIRED)
+find_package(PCL REQUIRED COMPONENTS common filters io)
+find_package(OpenMP REQUIRED)
 find_package(Boost REQUIRED COMPONENTS thread)
 
-set(Sophus_LIBRARIES libSophus.so)
-
-# Define the catkin package
-catkin_package(
-  CATKIN_DEPENDS geometry_msgs nav_msgs roscpp rospy std_msgs message_runtime cv_bridge vikit_common vikit_ros image_transport
-  DEPENDS EIGEN3 PCL OpenCV Sophus
-)
-
-# Include directories for dependencies
-include_directories(
-  ${catkin_INCLUDE_DIRS}
-  ${EIGEN3_INCLUDE_DIR}
-  ${PCL_INCLUDE_DIRS}
-  ${OpenCV_INCLUDE_DIRS}
-  ${Sophus_INCLUDE_DIRS}
-  include
-)
-
-
-# Include ONNX
-# message(STATUS "  CMAKE_CURRENT_SOURCE_DIR  = ${CMAKE_CURRENT_SOURCE_DIR}")
-
-# Set ONNX Runtime include directories FIRST
-set(onnxruntime_INCLUDE_DIRS
-  /usr/local/include
-  /usr/local/include/onnxruntime
-)
-
-# Build ONNX library directly
-add_library(onnx_lib
-  src/onnx/OrtSessionHandler.cpp
-  src/onnx/BaseOnnxRunner.h
-  src/onnx/Config.h
-  src/onnx/Configuration.h
-  src/onnx/SuperPoint.cpp
-  src/onnx/SuperPoint.hpp
-  src/onnx/Utility.hpp
-  src/onnx/transform.cpp
-  src/onnx/transform.h
-  src/onnx/viz2d.h
-)
-
-target_include_directories(onnx_lib
-  PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/onnx
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/onnx
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/onnx/ort_utility
-    ${onnxruntime_INCLUDE_DIRS}
-)
-
-# Find ONNX Runtime
-find_library(onnxruntime_LIBS NAMES onnxruntime PATHS /usr/local/lib)
-if(NOT onnxruntime_LIBS)
-  message(FATAL_ERROR "ONNX Runtime library not found. Please install onnxruntime.")
+set(VIKIT_SOURCE_DIR "" CACHE PATH "Root of the xuankuzcr/rpg_vikit checkout")
+set(SOPHUS_SOURCE_DIR "" CACHE PATH "Root of the Sophus a621ff checkout")
+set(ONNXRUNTIME_ROOT "" CACHE PATH "Root of an unpacked ONNX Runtime C/C++ distribution")
+find_path(ONNXRUNTIME_INCLUDE onnxruntime_cxx_api.h
+  HINTS "${ONNXRUNTIME_ROOT}" PATH_SUFFIXES include include/onnxruntime onnxruntime)
+find_library(ONNXRUNTIME_LIBRARY NAMES onnxruntime HINTS "${ONNXRUNTIME_ROOT}" PATH_SUFFIXES lib lib64)
+if(NOT ONNXRUNTIME_INCLUDE OR NOT ONNXRUNTIME_LIBRARY)
+  message(FATAL_ERROR "Install the ONNX Runtime C/C++ distribution or set ONNXRUNTIME_ROOT.")
+endif()
+if(NOT EXISTS "${VIKIT_SOURCE_DIR}/vikit_common/src/pinhole_camera.cpp")
+  message(FATAL_ERROR "Set VIKIT_SOURCE_DIR to the pinned rpg_vikit checkout from the README.")
+endif()
+if(NOT EXISTS "${SOPHUS_SOURCE_DIR}/sophus/se3.cpp")
+  message(FATAL_ERROR "Set SOPHUS_SOURCE_DIR to the pinned Sophus checkout from the README.")
 endif()
 
-# Link ONNX Runtime to onnx_lib
-target_link_libraries(onnx_lib
-  PRIVATE
-    ${onnxruntime_LIBS}
+set(vikit "${VIKIT_SOURCE_DIR}/vikit_common")
+add_library(fast_livo_camera STATIC
+  "${SOPHUS_SOURCE_DIR}/sophus/se3.cpp"
+  "${SOPHUS_SOURCE_DIR}/sophus/so3.cpp"
+  "${vikit}/src/atan_camera.cpp"
+  "${vikit}/src/equidistant_camera.cpp"
+  "${vikit}/src/math_utils.cpp"
+  "${vikit}/src/omni_camera.cpp"
+  "${vikit}/src/performance_monitor.cpp"
+  "${vikit}/src/pinhole_camera.cpp"
+  "${vikit}/src/polynomial_camera.cpp"
+  "${vikit}/src/robust_cost.cpp"
+  "${vikit}/src/vision.cpp"
 )
+target_include_directories(fast_livo_camera PUBLIC "${vikit}/include" "${SOPHUS_SOURCE_DIR}" ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(fast_livo_camera PUBLIC Eigen3::Eigen ${OpenCV_LIBS})
 
-if(CMAKE_BUILD_TYPE MATCHES Debug)
-  target_compile_options(onnx_lib PRIVATE -Wno-error)
-endif()
-# Add libraries
-add_library(vio 
-  src/vio.cpp 
-  src/frame.cpp 
-  src/visual_point.cpp
-  src/orb_detector.cpp
-  src/lightglue_detector.cpp
-  src/superglue_detector.cpp
-  src/xfeat_detector.cpp
-  src/feature_factory.cpp
-  
+add_executable(fastlivo_mapping
+  src/main.cpp src/LIVMapper.cpp src/IMU_Processing.cpp src/feature_factory.cpp
+  src/frame.cpp src/lightglue_detector.cpp src/onnx/OrtSessionHandler.cpp
+  src/onnx/SuperPoint.cpp src/onnx/transform.cpp src/orb_detector.cpp src/preprocess.cpp
+  src/superglue_detector.cpp src/vio.cpp src/visual_point.cpp src/voxel_map.cpp src/xfeat_detector.cpp
 )
-add_library(lio src/voxel_map.cpp)
-add_library(pre src/preprocess.cpp)
-add_library(imu_proc src/IMU_Processing.cpp)
-add_library(laser_mapping src/LIVMapper.cpp)
-
-# Add the main executable
-add_executable(fastlivo_mapping src/main.cpp)
-
-# Link libraries to the executable
-target_link_libraries(vio
-  PRIVATE
-    onnx_lib
-    ${catkin_LIBRARIES}
-    ${PCL_LIBRARIES}
-    ${OpenCV_LIBRARIES}
-    ${Sophus_LIBRARIES}
-    ${Boost_LIBRARIES}
-)
-
+target_include_directories(fastlivo_mapping PRIVATE
+  include include/onnx include/onnx/ort_utility src/onnx
+  "${ONNXRUNTIME_INCLUDE}" ${PCL_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(fastlivo_mapping
-  laser_mapping
-  vio
-  lio
-  pre
-  imu_proc
-  ${catkin_LIBRARIES}
-  ${PCL_LIBRARIES}
-  ${OpenCV_LIBRARIES}
-  ${Sophus_LIBRARIES}
-  ${Boost_LIBRARIES}
-)
+  fast_livo_camera Eigen3::Eigen OpenMP::OpenMP_CXX Boost::thread
+  ${PCL_LIBRARIES} ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
+ament_target_dependencies(fastlivo_mapping
+  ament_index_cpp cv_bridge geometry_msgs livox_ros_driver2 nav_msgs pcl_conversions
+  rclcpp sensor_msgs std_msgs tf2 tf2_ros visualization_msgs)
 
-# Link mimalloc if found
-if(mimalloc_FOUND)
-  target_link_libraries(fastlivo_mapping mimalloc)
+include(ProcessorCount)
+ProcessorCount(processors)
+if(processors GREATER 1)
+  if(processors GREATER 4)
+    set(processors 4)
+  endif()
+  target_compile_definitions(fastlivo_mapping PRIVATE MP_EN MP_PROC_NUM=${processors})
+else()
+  target_compile_definitions(fastlivo_mapping PRIVATE MP_PROC_NUM=1)
 endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm|ARM)")
+  target_compile_definitions(fastlivo_mapping PRIVATE ARM_ARCH)
+else()
+  target_compile_definitions(fastlivo_mapping PRIVATE X86_ARCH)
+endif()
+
+get_filename_component(onnxruntime_library_dir "${ONNXRUNTIME_LIBRARY}" DIRECTORY)
+set_property(TARGET fastlivo_mapping PROPERTY INSTALL_RPATH "${onnxruntime_library_dir}")
+install(TARGETS fastlivo_mapping DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY config launch rviz_cfg DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY weights DESTINATION share/${PROJECT_NAME} OPTIONAL FILES_MATCHING PATTERN "*.onnx")
+ament_package()

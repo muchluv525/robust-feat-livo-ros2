@@ -2,11 +2,20 @@
 
 int main(int argc, char **argv)
 {
-  ros::init(argc, argv, "laserMapping");
-  ros::NodeHandle nh;
-  image_transport::ImageTransport it(nh);
-  LIVMapper mapper(nh); 
-  mapper.initializeSubscribersAndPublishers(nh, it);
-  mapper.run();
-  return 0;
+  rclcpp::init(argc, argv);
+  const auto node = std::make_shared<rclcpp::Node>("laserMapping");
+  int result = 0;
+  try
+  {
+    LIVMapper mapper(node);
+    mapper.initializeSubscribersAndPublishers();
+    mapper.run();
+  }
+  catch (const std::exception &error)
+  {
+    RCLCPP_FATAL(node->get_logger(), "%s", error.what());
+    result = 1;
+  }
+  rclcpp::shutdown();
+  return result;
 }

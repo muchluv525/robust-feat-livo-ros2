@@ -36,7 +36,7 @@ lightglue:
   border_remove: 4
   confidence_thresh: 0.03
   dist_thresh: 4 # 2 to 4 is a good value for LightGlue
-  match_threshold: 0.1f #
+  match_threshold: 0.1 #
 
 # SuperGlue
 superglue:
@@ -48,7 +48,7 @@ superglue:
   border_remove: 4
   confidence_thresh: 0.015 # 0.015f to 0.02f is a good range for SuperGlue
   dist_thresh: 4     # 4 to 8 is a good value for SuperGlue
-  match_threshold: 0.05f #
+  match_threshold: 0.05 #
 
 # XFeat
 xfeat:
