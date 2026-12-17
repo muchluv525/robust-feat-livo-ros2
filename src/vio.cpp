@@ -100,6 +100,9 @@ void VIOManager::initializeVIO(rclcpp::Node &nh)
   RCLCPP_INFO(rclcpp::get_logger("fast_livo"), "[VIO] PnP+RANSAC match verification: %s (reproj %.1f px, gate %.1f px, min inliers %d)",
            pnp_en_ ? "on" : "off", pnp_reproj_px_, pnp_gate_px_, pnp_min_inliers_);
   fast_livo::parameter<bool>(nh, "desc_anchor.strict", desc_strict_, false);
+  reference_frame_window = fast_livo::parameter<int>(nh, "vio.reference_frame_window", 0);
+  if (reference_frame_window < 0)
+    throw std::invalid_argument("vio.reference_frame_window cannot be negative");
 
   // Create appropriate detector
   if (use_hybrid_mode_) {
@@ -267,6 +270,63 @@ void VIOManager::resetGrid()
   append_voxel_points.resize(length);
 
   total_points = 0;
+}
+
+VIOManager::ReferenceMemory VIOManager::referenceMemory() const
+{
+  ReferenceMemory stats;
+  std::unordered_set<const cv::UMatData *> images;
+  auto count_image = [&](const std::shared_ptr<Feature> &feature)
+  {
+    if (feature && feature->img_.u && images.insert(feature->img_.u).second)
+      stats.image_bytes += feature->img_.u->size;
+  };
+  for (const auto &entry : feat_map)
+  {
+    for (const auto *point : entry.second->voxel_points)
+    {
+      ++stats.points;
+      stats.observations += point->obs_.size();
+      for (const auto &observation : point->obs_) count_image(observation);
+      count_image(point->ref_patch);
+    }
+  }
+  stats.images = images.size();
+  return stats;
+}
+
+void VIOManager::pruneReferenceFrames(int first_frame_to_keep)
+{
+  // Clear the previous update's borrowed map-point pointers before retiring points.
+  visual_submap->reset();
+  for (auto voxel = feat_map.begin(); voxel != feat_map.end();)
+  {
+    VOXEL_POINTS &cell = *voxel->second;
+    auto &points = cell.voxel_points;
+    points.erase(std::remove_if(points.begin(), points.end(), [&](VisualPoint *point)
+    {
+      if (point->ref_patch && point->ref_patch->id_ < first_frame_to_keep)
+      {
+        point->ref_patch.reset();
+        point->has_ref_patch_ = false;
+        point->is_converged_ = false;
+      }
+      point->obs_.remove_if([&](const std::shared_ptr<Feature> &observation)
+      {
+        return observation->id_ < first_frame_to_keep;
+      });
+      if (!point->obs_.empty()) return false;
+      delete point;
+      return true;
+    }), points.end());
+    cell.count = static_cast<int>(points.size());
+    if (points.empty())
+    {
+      delete voxel->second;
+      voxel = feat_map.erase(voxel);
+    }
+    else ++voxel;
+  }
 }
 
 // void VIOManager::resetRvizDisplay()
@@ -1034,7 +1094,7 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
                   
                   // Debug: Verify the point we just added
                   if (descriptor_to_point.size() <= 5) {
-                    printf("[ VIO ] Debug: Added pt %p at index %zu, pos: (%.2f, %.2f, %.2f)\n", 
+                    RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: Added pt %p at index %zu, pos: (%.2f, %.2f, %.2f)\n",
                           (void*)pt, descriptor_to_point.size()-1, 
                           pt->pos_[0], pt->pos_[1], pt->pos_[2]);
                     fflush(stdout);
@@ -1200,7 +1260,7 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
     } else {
       // Debug: Print first match indices
       const auto& first_match = good_matches[0];
-      printf("[ VIO ] Debug: First match - queryIdx: %d, trainIdx: %d, distance: %f\n", 
+      RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: First match - queryIdx: %d, trainIdx: %d, distance: %f\n",
             first_match.queryIdx, first_match.trainIdx, first_match.distance);
     }
 
@@ -1255,7 +1315,7 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
       
       // Debug first few matches
       if (match_idx < 3) {
-        printf("[ VIO ] Debug: Match %zu - queryIdx: %d, trainIdx: %d\n", 
+        RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: Match %zu - queryIdx: %d, trainIdx: %d\n",
                match_idx, cur_idx, map_idx);
         fflush(stdout);
       }
@@ -1275,14 +1335,14 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
       
       // Debug: About to access descriptor_to_point
       if (match_idx < 5) {
-        printf("[ VIO ] Debug: About to access descriptor_to_point[%d]\n", map_idx);
+        RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: About to access descriptor_to_point[%d]\n", map_idx);
         fflush(stdout);
       }
       
       VisualPoint* pt = descriptor_to_point[map_idx];
       
       if (match_idx < 5) {
-        printf("[ VIO ] Debug: Got visual point ptr: %p\n", (void*)pt);
+        RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: Got visual point ptr: %p\n", (void*)pt);
         fflush(stdout);
       }
       
@@ -1293,20 +1353,20 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
       
       // Debug: About to access current_keypoints
       if (match_idx < 5) {
-        printf("[ VIO ] Debug: About to access current_keypoints_[%d]\n", cur_idx);
+        RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: About to access current_keypoints_[%d]\n", cur_idx);
         fflush(stdout);
       }
       
       const cv::KeyPoint& kp = current_keypoints_[cur_idx];
       
       if (match_idx < 5) {
-        printf("[ VIO ] Debug: Got keypoint at (%f, %f)\n", kp.pt.x, kp.pt.y);
+        RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: Got keypoint at (%f, %f)\n", kp.pt.x, kp.pt.y);
         fflush(stdout);
       }
       
       // Validate visual point position
       if (match_idx < 5) {
-        printf("[ VIO ] Debug: About to check pt->pos_ validity\n");
+        RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: About to check pt->pos_ validity\n");
         fflush(stdout);
       }
       
@@ -1316,14 +1376,14 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
       }
       
       if (match_idx < 5) {
-        printf("[ VIO ] Debug: pt->pos_ is valid: (%.2f, %.2f, %.2f)\n",
+        RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: pt->pos_ is valid: (%.2f, %.2f, %.2f)\n",
                pt->pos_[0], pt->pos_[1], pt->pos_[2]);
         fflush(stdout);
       }
       
       // Project map point to current frame
       if (match_idx < 10) {
-        printf("[ VIO ] Debug: About to project point to current frame\n");
+        RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: About to project point to current frame\n");
         fflush(stdout);
       }
       
@@ -1347,7 +1407,7 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
         V3D pt_cam = new_frame_->T_f_w_ * pt->pos_;
         
         if (match_idx < 10) {
-          printf("[ VIO ] Debug: pt_cam: (%.2f, %.2f, %.2f)\n", 
+          RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: pt_cam: (%.2f, %.2f, %.2f)\n",
                  pt_cam[0], pt_cam[1], pt_cam[2]);
           fflush(stdout);
         }
@@ -1355,7 +1415,7 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
         // Check if point is behind camera
         if (pt_cam[2] <= 0) {
           if (match_idx < 10) {
-            printf("[ VIO ] Debug: Point behind camera, skipping\n");
+            RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: Point behind camera, skipping\n");
           }
           continue;
         }
@@ -1364,7 +1424,7 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
         pc_projected = new_frame_->cam_->world2cam(pt_cam);
         
         if (match_idx < 10) {
-          printf("[ VIO ] Debug: Successfully projected to (%.2f, %.2f)\n",
+          RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: Successfully projected to (%.2f, %.2f)\n",
                  pc_projected[0], pc_projected[1]);
           fflush(stdout);
         }
@@ -1375,7 +1435,7 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
       
       // Validate geometric consistency
       if (match_idx < 10) {
-        printf("[ VIO ] Debug: About to validate match geometry\n");
+        RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: About to validate match geometry\n");
         fflush(stdout);
       }
       
@@ -1390,7 +1450,7 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
       
       if (geometry_valid) {
         if (match_idx < 10) {
-          printf("[ VIO ] Debug: Processing valid match - finding reference feature\n");
+          RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: Processing valid match - finding reference feature\n");
           fflush(stdout);
         }
         
@@ -1400,12 +1460,12 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
         if (pt->ref_patch) {
           ref_ftr = pt->ref_patch;
           if (match_idx < 10) {
-            printf("[ VIO ] Debug: Using existing ref_patch\n");
+            RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: Using existing ref_patch\n");
             fflush(stdout);
           }
         } else {
           if (match_idx < 10) {
-            printf("[ VIO ] Debug: No ref_patch, searching in %zu observations\n", pt->obs_.size());
+            RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: No ref_patch, searching in %zu observations\n", pt->obs_.size());
             fflush(stdout);
           }
           // If no ref_patch set yet, use the first observation with valid data
@@ -1429,7 +1489,7 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
         }
         
         if (match_idx < 10) {
-          printf("[ VIO ] Debug: ref_ftr = %p, is_normal_initialized = %d\n", 
+          RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: ref_ftr = %p, is_normal_initialized = %d\n",
                  (void*)ref_ftr.get(), pt->is_normal_initialized_);
           fflush(stdout);
         }
@@ -1483,7 +1543,7 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
           }
           
           if (match_idx < 10) {
-            printf("[ VIO ] Debug: f_ OK: (%.2f, %.2f, %.2f)\n", 
+            RCLCPP_DEBUG(rclcpp::get_logger("fast_livo"), "[ VIO ] Debug: f_ OK: (%.2f, %.2f, %.2f)\n",
                    ref_ftr->f_[0], ref_ftr->f_[1], ref_ftr->f_[2]);
             // printf("[ VIO ] Debug: All ref_ftr checks passed!\n");
             fflush(stdout);
@@ -2072,8 +2132,6 @@ void VIOManager::updateVisualMapPoints(cv::Mat img)
     V2D pc(new_frame_->w2c(pt->pos_));
     bool add_flag = false;
     
-    float *patch_temp = new float[patch_size_total];
-    getImagePatch(img, pc, patch_temp, 0);
     // TODO: condition: distance and view_angle
     // Step 1: time
     std::shared_ptr<Feature> last_feature = pt->obs_.back();
@@ -2101,6 +2159,8 @@ void VIOManager::updateVisualMapPoints(cv::Mat img)
     }
     if (add_flag)
     {
+      auto patch_temp = std::make_unique<float[]>(patch_size_total);
+      getImagePatch(img, pc, patch_temp.get(), 0);
       update_num += 1;
       update_flag[i] = 1;
       Vector3d f = cam->cam2world(pc);
@@ -2130,7 +2190,8 @@ void VIOManager::updateVisualMapPoints(cv::Mat img)
         }
       }
       
-      auto ftr_new = std::make_shared<Feature>(pt, patch_temp, pc, f, new_frame_->T_f_w_, visual_submap->search_levels[i], descriptor);
+      auto ftr_new = std::make_shared<Feature>(pt, patch_temp.get(), pc, f, new_frame_->T_f_w_, visual_submap->search_levels[i], descriptor);
+      patch_temp.release();  // Feature owns the patch.
       ftr_new->img_ = img;
       ftr_new->id_ = new_frame_->id_;
       ftr_new->inv_expo_time_ = state->inv_expo_time;
@@ -3089,6 +3150,9 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unor
   }
   
   resetGrid();
+
+  if (reference_frame_window > 0 && frame_count % 10 == 0 && new_frame_->id_ >= reference_frame_window)
+    pruneReferenceFrames(new_frame_->id_ - reference_frame_window + 1);
 
   double t1 = omp_get_wtime();
 

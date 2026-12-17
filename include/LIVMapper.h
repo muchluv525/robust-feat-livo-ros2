@@ -52,6 +52,8 @@ public:
   void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr &msg_in);
   void imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in);
   void img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in);
+  void enqueueImage(const builtin_interfaces::msg::Time &stamp, cv::Mat decoded,
+                    const sensor_msgs::msg::Image::ConstSharedPtr &raw = {});
   void publish_img_rgb(const rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr &pubImage, VIOManagerPtr vio_manager);
   void publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubLaserCloudFullRes, VIOManagerPtr vio_manager);
   void publish_visual_sub_map(const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubSubVisualMap);
@@ -75,6 +77,10 @@ public:
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   std::string output_directory;
   std::string image_transport;
+  int camera_queue_limit = 0;
+  std::size_t dropped_camera_frames = 0;
+  double memory_stats_period = 0.0;
+  double last_memory_stats_time = 0.0;
   string vio_logfilepath;
   string lid_topic, imu_topic, seq_name, logpath, img_topic;
   V3D extT;
@@ -107,6 +113,7 @@ public:
   double lidar_time_offset = 0.0;
 
   bool gravity_align_en = false, gravity_align_finished = false;
+  bool align_initial_heading = false;
 
   bool sync_jump_flag = false;
 
@@ -160,7 +167,6 @@ public:
 
   nav_msgs::msg::Path path;
   nav_msgs::msg::Odometry odomAftMapped;
-  geometry_msgs::msg::Quaternion geoQuat;
   geometry_msgs::msg::PoseStamped msg_body_pose;
 
   PreprocessPtr p_pre;

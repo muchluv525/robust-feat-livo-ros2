@@ -98,6 +98,38 @@ Direct and ORB run without model files.
 
 ## Run
 
+### Jetson live profile
+
+The Jetson deployment uses the low-latency CUDA XFeat profile. Start the
+camera and Livox drivers, then run the mapper from the deployment directory.
+
+```bash
+cd ~/robustfeat-ros2
+./run-live.sh cuda xfeat
+```
+
+The deployment reads `config/dataset.yaml` for sensor topics and extrinsics,
+`config/camera.yaml` for intrinsics, and `config/features/xfeat.yaml` in the
+source package for XFeat settings. It uses `xfeat.top_k: 0` and a
+`common.camera_queue_limit` of 8. The live odometry topic is
+`/robustfeat_live/aft_mapped_to_init`. The site profile enables gravity
+alignment and initial forward-left-up heading alignment.
+
+The mapper queues the decoded camera image directly and uses the same sensor
+synchronization and state estimation. Image and registered-cloud message
+conversion and path publication are skipped when those outputs have no
+subscribers. Subscribe with RViz when you need those outputs. Frequent
+synchronization warnings are throttled and detailed VIO traces use debug
+logging.
+
+In one 1× Jetson replay of 7,005 recorded sensor messages, the median
+sensor-to-publish latency went from 455.7 to 174.7 ms and P95 went from 891.4
+to 207.4 ms. The low-latency run produced 9.32 Hz odometry. Separate 1× replays
+of the candidate measured roughly 779–891 ms P95. A paced comparison that
+processed the same 76 pose timestamps produced identical logged poses.
+
+### Standard ROS 2 launch
+
 Pass the dataset, camera, and frontend YAMLs to the launch file. Paths may be
 absolute or relative to the installed `config/` directory. The launch file
 also accepts `output_directory`, `seq_name`, `pose_output` and `rviz`. For
@@ -124,6 +156,7 @@ Set `common.img_topic`, `common.lid_topic` and `common.imu_topic` in the dataset
 YAML to match the bag or driver. An image topic ending in `/compressed` is
 decoded as `sensor_msgs/msg/CompressedImage`. For other topic names,
 `common.image_transport` can explicitly select `raw` or `compressed`.
+For CUDA XFeat, use `feature_cfg:=features/xfeat.yaml device:=cuda`.
 The mapper publishes `/path`, `/aft_mapped_to_init`, `/cloud_registered`,
 `/rgb_img` and the `camera_init` to `aft_mapped` TF transform. With pose output
 enabled, the mapper also writes a TUM trajectory and a visual timing CSV under

@@ -1,8 +1,12 @@
 # outputs
 Log/
+log/
+runs/
 build/
+install/
 res/
 *.csv
+*.log
 __pycache__/
 .omc/
 # third-party ONNX Runtime checkouts (install it separately, see scripts/install_onnx_runtime.bash)

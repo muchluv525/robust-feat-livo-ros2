@@ -52,6 +52,7 @@ superglue:
 
 # XFeat
 xfeat:
+  top_k: 0
   extractor_path: "weights/xfeat.onnx"
   matcher_path: "weights/xfeat_matcher.onnx"
   device: "cuda"

@@ -59,6 +59,10 @@ void LIVMapper::readParameters(rclcpp::Node &nh)
   fast_livo::parameter<string>(nh, "common.img_topic", img_topic, "/left_camera/image");
   image_transport = fast_livo::parameter<string>(nh, "common.image_transport", "auto");
   output_directory = fast_livo::parameter<string>(nh, "output_directory", "Log");
+  camera_queue_limit = fast_livo::parameter<int>(nh, "common.camera_queue_limit", 0);
+  memory_stats_period = fast_livo::parameter<double>(nh, "debug.memory_stats_period", 0.0);
+  if (camera_queue_limit < 0 || camera_queue_limit == 1)
+    throw std::invalid_argument("common.camera_queue_limit must be 0 or at least 2");
   if (image_transport != "auto" && image_transport != "raw" && image_transport != "compressed")
     throw std::invalid_argument("common.image_transport must be auto, raw, or compressed");
 
@@ -86,6 +90,7 @@ void LIVMapper::readParameters(rclcpp::Node &nh)
   fast_livo::parameter<double>(nh, "time_offset.lidar_time_offset", lidar_time_offset, 0.0);
   fast_livo::parameter<bool>(nh, "uav.imu_rate_odom", imu_prop_enable, false);
   fast_livo::parameter<bool>(nh, "uav.gravity_align_en", gravity_align_en, false);
+  fast_livo::parameter<bool>(nh, "uav.align_initial_heading", align_initial_heading, false);
 
   fast_livo::parameter<string>(nh, "evo.seq_name", seq_name, "01");
   fast_livo::parameter<bool>(nh, "evo.pose_output_en", pose_output_en, false);
@@ -93,6 +98,8 @@ void LIVMapper::readParameters(rclcpp::Node &nh)
   fast_livo::parameter<double>(nh, "imu.acc_cov", acc_cov, 1.0);
   fast_livo::parameter<int>(nh, "imu.imu_int_frame", imu_int_frame, 3);
   fast_livo::parameter<bool>(nh, "imu.imu_en", imu_en, false);
+  if (align_initial_heading && (!imu_en || !gravity_align_en))
+    throw std::invalid_argument("uav.align_initial_heading requires IMU and gravity alignment");
   fast_livo::parameter<bool>(nh, "imu.gravity_est_en", gravity_est_en, true);
   fast_livo::parameter<bool>(nh, "imu.ba_bg_est_en", ba_bg_est_en, true);
 
@@ -209,10 +216,10 @@ void LIVMapper::initializeSubscribersAndPublishers()
   using std::placeholders::_1;
   if (p_pre->lidar_type == AVIA)
     sub_livox = nh.create_subscription<livox_ros_driver2::msg::CustomMsg>(
-        lid_topic, rclcpp::SensorDataQoS().keep_last(100), std::bind(&LIVMapper::livox_pcl_cbk, this, _1));
+       lid_topic, rclcpp::SensorDataQoS().keep_last(1), std::bind(&LIVMapper::livox_pcl_cbk, this, _1));
   else
     sub_pcl = nh.create_subscription<sensor_msgs::msg::PointCloud2>(
-        lid_topic, rclcpp::SensorDataQoS().keep_last(100), std::bind(&LIVMapper::standard_pcl_cbk, this, _1));
+        lid_topic, rclcpp::SensorDataQoS().keep_last(1), std::bind(&LIVMapper::standard_pcl_cbk, this, _1));
   if (imu_en)
     sub_imu = nh.create_subscription<sensor_msgs::msg::Imu>(
         imu_topic, rclcpp::SensorDataQoS().keep_last(2000), std::bind(&LIVMapper::imu_cbk, this, _1));
@@ -222,13 +229,13 @@ void LIVMapper::initializeSubscribersAndPublishers()
         (image_transport == "auto" && img_topic.size() >= 11 && img_topic.substr(img_topic.size() - 11) == "/compressed");
     if (compressed)
       sub_compressed_img = nh.create_subscription<sensor_msgs::msg::CompressedImage>(
-          img_topic, rclcpp::SensorDataQoS().keep_last(30),
+          img_topic, rclcpp::SensorDataQoS().keep_last(1),
           [this](const sensor_msgs::msg::CompressedImage::ConstSharedPtr msg) {
             try
             {
-              const cv::Mat image = cv::imdecode(msg->data, cv::IMREAD_COLOR);
+              cv::Mat image = cv::imdecode(msg->data, cv::IMREAD_COLOR);
               if (image.empty()) throw std::runtime_error("invalid compressed image");
-              img_cbk(cv_bridge::CvImage(msg->header, "bgr8", image).toImageMsg());
+              enqueueImage(msg->header.stamp, std::move(image));
             }
             catch (const std::exception &error)
             {
@@ -238,7 +245,7 @@ void LIVMapper::initializeSubscribersAndPublishers()
           });
     else
       sub_img = nh.create_subscription<sensor_msgs::msg::Image>(
-          img_topic, rclcpp::SensorDataQoS().keep_last(30), std::bind(&LIVMapper::img_cbk, this, _1));
+          img_topic, rclcpp::SensorDataQoS().keep_last(1), std::bind(&LIVMapper::img_cbk, this, _1));
   }
 
   pubLaserCloudFullRes = nh.create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 10);
@@ -278,16 +285,26 @@ void LIVMapper::gravityAlignment()
   if (!p_imu->imu_need_init && !gravity_align_finished) 
   {
     std::cout << "Gravity Alignment Starts" << std::endl;
-    V3D ez(0, 0, -1), gz(_state.gravity);
-    Quaterniond G_q_I0 = Quaterniond::FromTwoVectors(gz, ez);
-    M3D G_R_I0 = G_q_I0.toRotationMatrix();
+    const V3D down(0, 0, -1);
+    const M3D G_R_I0 = align_initial_heading
+        ? GravityAlignedFluRotation(_state.rot_end, _state.gravity)
+        : Quaterniond::FromTwoVectors(_state.gravity, down).toRotationMatrix();
 
     _state.pos_end = G_R_I0 * _state.pos_end;
     _state.rot_end = G_R_I0 * _state.rot_end;
     _state.vel_end = G_R_I0 * _state.vel_end;
     _state.gravity = G_R_I0 * _state.gravity;
+
+    // Position, velocity and gravity errors are expressed in the world frame.
+    auto covariance_transform = Eigen::Matrix<double, DIM_STATE, DIM_STATE>::Identity().eval();
+    covariance_transform.block<3, 3>(3, 3) = G_R_I0;
+    covariance_transform.block<3, 3>(7, 7) = G_R_I0;
+    covariance_transform.block<3, 3>(16, 16) = G_R_I0;
+    _state.cov = covariance_transform * _state.cov * covariance_transform.transpose();
+
     gravity_align_finished = true;
-    std::cout << "Gravity Alignment Finished" << std::endl;
+    std::cout << (align_initial_heading ? "Gravity and initial FLU heading aligned"
+                                        : "Gravity Alignment Finished") << std::endl;
   }
 }
 
@@ -349,6 +366,28 @@ void LIVMapper::handleVIO()
   }
 
   vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list, voxelmap_manager->voxel_map_, LidarMeasures.last_lio_update_time - _first_lidar_time);
+
+  const double now = omp_get_wtime();
+  if (memory_stats_period > 0 && now - last_memory_stats_time >= memory_stats_period)
+  {
+    const auto reference = vio_manager->referenceMemory();
+    std::size_t queued_image_bytes = 0;
+    for (const auto &image : img_buffer) queued_image_bytes += image.total() * image.elemSize();
+    std::cout << "MEMORY_STATS frame=" << vio_manager->frame_count
+              << " visual_voxels=" << vio_manager->feat_map.size()
+              << " visual_points=" << reference.points
+              << " observations=" << reference.observations
+              << " reference_images=" << reference.images
+              << " reference_image_bytes=" << reference.image_bytes
+              << " image_queue=" << img_buffer.size()
+              << " image_queue_bytes=" << queued_image_bytes
+              << " camera_dropped=" << dropped_camera_frames
+              << " imu_queue=" << imu_buffer.size()
+              << " lidar_queue=" << lid_raw_data_buffer.size()
+              << " lidar_voxels=" << voxelmap_manager->voxel_map_.size()
+              << " path_poses=" << path.poses.size() << std::endl;
+    last_memory_stats_time = now;
+  }
 
   if (imu_prop_enable) 
   {
@@ -455,8 +494,6 @@ void LIVMapper::handleLIO()
             << q.x() << " " << q.y() << " " << q.z() << " " << q.w() << std::endl;
   }
   
-  euler_cur = RotMtoEuler(_state.rot_end);
-  geoQuat = fast_livo::quaternion(euler_cur(0), euler_cur(1), euler_cur(2));
   publish_odometry(pubOdomAftMapped);
 
   double t3 = omp_get_wtime();
@@ -833,7 +870,7 @@ void LIVMapper::imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in)
 
   if (last_timestamp_lidar > 0.0 && fabs(last_timestamp_lidar - timestamp) > 0.5 && (!ros_driver_fix_en))
   {
-    RCLCPP_WARN(rclcpp::get_logger("fast_livo"), "IMU and LiDAR not synced! delta time: %lf .\n", last_timestamp_lidar - timestamp);
+    RCLCPP_WARN_THROTTLE(rclcpp::get_logger("fast_livo"), *node_->get_clock(), 1000, "IMU and LiDAR not synced! delta time: %lf .\n", last_timestamp_lidar - timestamp);
   }
 
   if (ros_driver_fix_en) timestamp += std::round(last_timestamp_lidar - timestamp);
@@ -883,14 +920,13 @@ cv::Mat LIVMapper::getImageFromMsg(const sensor_msgs::msg::Image::ConstSharedPtr
 
 void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
 {
+  enqueueImage(msg_in->header.stamp, {}, msg_in);
+}
+
+void LIVMapper::enqueueImage(const builtin_interfaces::msg::Time &stamp, cv::Mat decoded,
+                             const sensor_msgs::msg::Image::ConstSharedPtr &raw)
+{
   if (!img_en) return;
-  sensor_msgs::msg::Image::SharedPtr msg(new sensor_msgs::msg::Image(*msg_in));
-  // if fast_livo::seconds(((abs(msg->header.stamp) - last_timestamp_img) > 0.2 && last_timestamp_img > 0) || sync_jump_flag)
-  // {
-  //   RCLCPP_WARN(rclcpp::get_logger("fast_livo"), "img jumps %.3f\n", fast_livo::seconds(msg->header.stamp) - last_timestamp_img);
-  //   sync_jump_flag = true;
-  //   msg->header.stamp = fast_livo::stamp(last_timestamp_img + 0.1);
-  // }
 
   // Hiliti2022 40Hz
   if (hilti_en)
@@ -899,7 +935,7 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
     if (++frame_counter % 4 != 0) return;
   }
   // double msg_header_time =  fast_livo::seconds(msg->header.stamp);
-  double msg_header_time = fast_livo::seconds(msg->header.stamp) + img_time_offset;
+  double msg_header_time = fast_livo::seconds(stamp) + img_time_offset;
   if (abs(msg_header_time - last_timestamp_img) < 0.001) return;
   RCLCPP_INFO(rclcpp::get_logger("fast_livo"), "Get image, its header time: %.6f", msg_header_time);
   // cut by timestamp in dropPreLidarData
@@ -922,7 +958,18 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
     return;
   }
 
-  cv::Mat img_cur = getImageFromMsg(msg);
+  cv::Mat img_cur = decoded.empty() ? getImageFromMsg(raw) : std::move(decoded);
+  if (camera_queue_limit > 0)
+  {
+    // The next VIO update consumes the image already selected by the LIO update.
+    const int keep = slam_mode_ == LIVO && LidarMeasures.lio_vio_flg == LIO ? 1 : 0;
+    while (img_buffer.size() >= static_cast<std::size_t>(camera_queue_limit))
+    {
+      img_buffer.erase(img_buffer.begin() + keep);
+      img_time_buffer.erase(img_time_buffer.begin() + keep);
+      ++dropped_camera_frames;
+    }
+  }
   img_buffer.push_back(img_cur);
   img_time_buffer.push_back(img_time_correct);
 
@@ -1175,6 +1222,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
 
 void LIVMapper::publish_img_rgb(const rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr &pubImage, VIOManagerPtr vio_manager)
 {
+  if (pubImage->get_subscription_count() + pubImage->get_intra_process_subscription_count() == 0) return;
   cv::Mat img_rgb = vio_manager->img_cp;
   cv_bridge::CvImage out_msg;
   out_msg.header.stamp = node_->now();
@@ -1233,20 +1281,24 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
     }
   }
 
-  /*** Publish Frame ***/
-  sensor_msgs::msg::PointCloud2 laserCloudmsg;
-  if (img_en)
+  if (pubLaserCloudFullRes->get_subscription_count() + pubLaserCloudFullRes->get_intra_process_subscription_count() > 0)
   {
-    // cout << "RGB pointcloud size: " << laserCloudWorldRGB->size() << endl;
-    pcl::toROSMsg(*laserCloudWorldRGB, laserCloudmsg);
+    /*** Publish Frame ***/
+    sensor_msgs::msg::PointCloud2 laserCloudmsg;
+    if (img_en)
+    {
+      // cout << "RGB pointcloud size: " << laserCloudWorldRGB->size() << endl;
+      pcl::toROSMsg(*laserCloudWorldRGB, laserCloudmsg);
+    }
+    else
+    {
+      pcl::toROSMsg(*pcl_w_wait_pub, laserCloudmsg);
+    }
+    laserCloudmsg.header.stamp = node_->now(); //.fromSec(last_timestamp_lidar);
+    laserCloudmsg.header.frame_id = "camera_init";
+    pubLaserCloudFullRes->publish(laserCloudmsg);
+
   }
-  else 
-  { 
-    pcl::toROSMsg(*pcl_w_wait_pub, laserCloudmsg); 
-  }
-  laserCloudmsg.header.stamp = node_->now(); //.fromSec(last_timestamp_lidar);
-  laserCloudmsg.header.frame_id = "camera_init";
-  pubLaserCloudFullRes->publish(laserCloudmsg);
 
   /**************** save map ****************/
   /* 1. make sure you have enough memories
@@ -1331,13 +1383,14 @@ void LIVMapper::publish_effect_world(const rclcpp::Publisher<sensor_msgs::msg::P
 
 template <typename T> void LIVMapper::set_posestamp(T &out)
 {
+  const Eigen::Quaterniond orientation(_state.rot_end);
   out.position.x = _state.pos_end(0);
   out.position.y = _state.pos_end(1);
   out.position.z = _state.pos_end(2);
-  out.orientation.x = geoQuat.x;
-  out.orientation.y = geoQuat.y;
-  out.orientation.z = geoQuat.z;
-  out.orientation.w = geoQuat.w;
+  out.orientation.x = orientation.x();
+  out.orientation.y = orientation.y();
+  out.orientation.z = orientation.z();
+  out.orientation.w = orientation.w();
 }
 
 void LIVMapper::publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr &pubOdomAftMapped)
@@ -1367,15 +1420,16 @@ void LIVMapper::publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry
 
   if (est_file.is_open()) {
         double t = fast_livo::seconds(odomAftMapped.header.stamp);
+        const auto &pose = odomAftMapped.pose.pose;
         est_file << std::fixed << std::setprecision(6)
                  << t << " "
-                 << _state.pos_end(0) << " "
-                 << _state.pos_end(1) << " "
-                 << _state.pos_end(2) << " "
-                 << geoQuat.x << " "
-                 << geoQuat.y << " "
-                 << geoQuat.z << " "
-                 << geoQuat.w << "\n";
+                 << pose.position.x << " "
+                 << pose.position.y << " "
+                 << pose.position.z << " "
+                 << pose.orientation.x << " "
+                 << pose.orientation.y << " "
+                 << pose.orientation.z << " "
+                 << pose.orientation.w << "\n";
         est_file.flush();
     }
 }
@@ -1394,5 +1448,6 @@ void LIVMapper::publish_path(const rclcpp::Publisher<nav_msgs::msg::Path>::Share
   msg_body_pose.header.stamp = node_->now();
   msg_body_pose.header.frame_id = "camera_init";
   path.poses.push_back(msg_body_pose);
-  pubPath->publish(path);
+  if (pubPath->get_subscription_count() + pubPath->get_intra_process_subscription_count() > 0)
+    pubPath->publish(path);
 }

@@ -148,6 +148,15 @@ public:
   int current_match_num = 0;
   int current_good_match_num = 0;
   int map_descriptor_size = 0;
+  int reference_frame_window = 0;
+
+  struct ReferenceMemory
+  {
+    std::size_t points = 0;
+    std::size_t observations = 0;
+    std::size_t images = 0;
+    std::size_t image_bytes = 0;
+  };
 
   Matrix<double, DIM_STATE, DIM_STATE> G, H_T_H;
   MatrixXd K, H_sub_inv;
@@ -173,6 +182,8 @@ public:
   void updateStateInverse(cv::Mat img, int level);
   void updateState(cv::Mat img, int level);
   void processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &feat_map, double img_time);
+  ReferenceMemory referenceMemory() const;
+  void pruneReferenceFrames(int first_frame_to_keep);
   void retrieveFromVisualSparseMap(cv::Mat img, vector<pointWithVar> &pg, const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &plane_map);
   void generateVisualMapPoints(cv::Mat img, vector<pointWithVar> &pg);
   void setImuToLidarExtrinsic(const V3D &transl, const M3D &rot);

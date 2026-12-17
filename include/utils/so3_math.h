@@ -2,6 +2,7 @@
 #define SO3_MATH_H
 
 #include <Eigen/Core>
+#include <Eigen/Geometry>
 #include <math.h>
 
 #define SKEW_SYM_MATRX(v) 0.0, -v[2], v[1], v[2], 0.0, -v[0], -v[1], v[0], 0.0
@@ -84,6 +85,23 @@ template <typename T> Eigen::Matrix<T, 3, 1> RotMtoEuler(const Eigen::Matrix<T, 
   }
   Eigen::Matrix<T, 3, 1> ang(x, y, z);
   return ang;
+}
+
+inline Eigen::Matrix3d GravityAlignedFluRotation(const Eigen::Matrix3d &body_rotation,
+                                                 const Eigen::Vector3d &gravity)
+{
+  const Eigen::Vector3d up = -gravity.normalized();
+  const Eigen::Vector3d body_forward = body_rotation.col(0);
+  Eigen::Vector3d forward = body_forward - up * up.dot(body_forward);
+  // When the forward axis is nearly vertical, recover heading from the left axis.
+  if (forward.squaredNorm() < 1e-8) forward = body_rotation.col(1).cross(up);
+  forward.normalize();
+
+  Eigen::Matrix3d rotation;
+  rotation.row(0) = forward.transpose();
+  rotation.row(1) = up.cross(forward).transpose();
+  rotation.row(2) = up.transpose();
+  return rotation;
 }
 
 #endif
