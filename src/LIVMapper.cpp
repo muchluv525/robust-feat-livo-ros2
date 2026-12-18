@@ -12,6 +12,7 @@ which is included as part of this source code package.
 
 #include "LIVMapper.h"
 #include "camera_parameters.h"
+#include "XFeatPipeline.h"
 
 LIVMapper::LIVMapper(rclcpp::Node::SharedPtr node)
     : node_(std::move(node)), extT(0, 0, 0),
@@ -365,12 +366,19 @@ void LIVMapper::handleVIO()
     vio_manager->plot_flag = false;
   }
 
-  vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list, voxelmap_manager->voxel_map_, LidarMeasures.last_lio_update_time - _first_lidar_time);
+  const double wait_start = omp_get_wtime();
+  if (pipeline_) pipeline_->consume(*vio_manager, LidarMeasures.measures.back().img);
+  const double before_vio = omp_get_wtime();
+  vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list, voxelmap_manager->voxel_map_,
+                            LidarMeasures.last_lio_update_time - _first_lidar_time, bool(pipeline_));
+  printf("PIPE_VIO %.6f %.3f %.3f\n",LidarMeasures.last_lio_update_time,
+         (before_vio-wait_start)*1000.,(omp_get_wtime()-before_vio)*1000.);
 
   const double now = omp_get_wtime();
   if (memory_stats_period > 0 && now - last_memory_stats_time >= memory_stats_period)
   {
     const auto reference = vio_manager->referenceMemory();
+    std::lock_guard<std::mutex> buffer_lock(mtx_buffer);
     std::size_t queued_image_bytes = 0;
     for (const auto &image : img_buffer) queued_image_bytes += image.total() * image.elemSize();
     std::cout << "MEMORY_STATS frame=" << vio_manager->frame_count
@@ -623,23 +631,48 @@ void LIVMapper::run()
 {
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node_);
-  rclcpp::WallRate rate(5000);
-  while (rclcpp::ok())
-  {
-    executor.spin_some();
-    if (!sync_packages(LidarMeasures)) 
-    {
-      rate.sleep();
-      continue;
+  const char *trial=std::getenv("XFEAT_PIPELINE");
+  const std::string mode=trial ? trial : "serial";
+  // Timer-based propagation shares the estimator state. Leave that mode serial.
+  const bool ingress = mode!="serial" && !imu_prop_enable && slam_mode_==LIVO &&
+      vio_manager->use_hybrid_mode_ && vio_manager->feature_type_==fast_livo2::FeatureType::XFEAT &&
+      bool(vio_manager->feature_detector_);
+  if (ingress && mode!="ingress") pipeline_=std::make_unique<XFeatPipeline>(*vio_manager);
+  printf("PIPELINE ingress=%d extract=%d\n",int(ingress),int(bool(pipeline_)));
+  std::atomic<bool> stop{false};
+  std::exception_ptr input_failure;
+  std::thread receiver;
+  if (ingress) receiver=std::thread([&]{
+    try {
+      while (!stop.load() && rclcpp::ok()) executor.spin_once(std::chrono::milliseconds(10));
+    } catch (...) {
+      input_failure=std::current_exception(); stop.store(true); sig_buffer.notify_all();
     }
-    handleFirstFrame();
-
-    processImu();
-
-    // if (!p_imu->imu_time_init) continue;
-
-    stateEstimationAndMapping();
-  }
+  });
+  auto finish=[&]{
+    stop.store(true);
+    if (receiver.joinable()) receiver.join();
+    pipeline_.reset();
+  };
+  try {
+    rclcpp::WallRate rate(5000);
+    while (rclcpp::ok() && !stop.load()) {
+      if (!ingress) executor.spin_some();
+      {
+        std::unique_lock<std::mutex> lock(mtx_buffer);
+        if (!sync_packages(LidarMeasures)) {
+          if (ingress) sig_buffer.wait_for(lock,std::chrono::milliseconds(5));
+          else { lock.unlock(); rate.sleep(); }
+          continue;
+        }
+      }
+      handleFirstFrame();
+      processImu();
+      stateEstimationAndMapping();
+    }
+  } catch (...) { finish(); throw; }
+  finish();
+  if (input_failure) std::rethrow_exception(input_failure);
   savePCD();
 }
 
@@ -946,14 +979,14 @@ void LIVMapper::enqueueImage(const builtin_interfaces::msg::Time &stamp, cv::Mat
     return;
   }
 
-  mtx_buffer.lock();
+  std::unique_lock<std::mutex> lock(mtx_buffer);
 
   double img_time_correct = msg_header_time; // last_timestamp_lidar + 0.105;
 
   if (img_time_correct - last_timestamp_img < 0.02)
   {
     RCLCPP_WARN(rclcpp::get_logger("fast_livo"), "Image need Jumps: %.6f", img_time_correct);
-    mtx_buffer.unlock();
+    lock.unlock();
     sig_buffer.notify_all();
     return;
   }
@@ -972,6 +1005,7 @@ void LIVMapper::enqueueImage(const builtin_interfaces::msg::Time &stamp, cv::Mat
   }
   img_buffer.push_back(img_cur);
   img_time_buffer.push_back(img_time_correct);
+  if (pipeline_) pipeline_->submit(img_time_correct,img_buffer.back(),img_time_buffer);
 
   // RCLCPP_INFO(rclcpp::get_logger("fast_livo"), "Correct Image time: %.6f", img_time_correct);
 
@@ -979,13 +1013,18 @@ void LIVMapper::enqueueImage(const builtin_interfaces::msg::Time &stamp, cv::Mat
   // cv::imshow("img", img);
   // cv::waitKey(1);
   // cout<<"last_timestamp_img:::"<<last_timestamp_img<<endl;
-  mtx_buffer.unlock();
+  lock.unlock();
   sig_buffer.notify_all();
 }
 
 bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
 {
-  if (lid_raw_data_buffer.empty() && lidar_en) return false;
+  static const bool allow_early_visual = [] {
+    const char *mode = std::getenv("XFEAT_PIPELINE");
+    return mode && std::string(mode) == "early";
+  }();
+  const bool has_lio_for_image = pipeline_ && slam_mode_ == LIVO && meas.lio_vio_flg == LIO;
+  if (lid_raw_data_buffer.empty() && lidar_en && !(allow_early_visual && has_lio_for_image)) return false;
   if (img_buffer.empty() && img_en) return false;
   if (imu_buffer.empty() && imu_en) return false;
 
@@ -1018,7 +1057,6 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
 
     m.imu.clear();
     m.lio_time = meas.lidar_frame_end_time;
-    mtx_buffer.lock();
     while (!imu_buffer.empty())
     {
       if (fast_livo::seconds(imu_buffer.front()->header.stamp) > meas.lidar_frame_end_time) break;
@@ -1027,8 +1065,6 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     }
     lid_raw_data_buffer.pop_front();
     lid_header_time_buffer.pop_front();
-    mtx_buffer.unlock();
-    sig_buffer.notify_all();
 
     meas.lio_vio_flg = LIO; // process lidar topic, so timestamp should be lidar scan end.
     meas.measures.push_back(m);
@@ -1086,7 +1122,6 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
       // printf("[ Data Cut ] img_capture_time: %lf \n", img_capture_time);
       m.imu.clear();
       m.lio_time = img_capture_time;
-      mtx_buffer.lock();
       while (!imu_buffer.empty())
       {
         if (fast_livo::seconds(imu_buffer.front()->header.stamp) > m.lio_time) break;
@@ -1097,8 +1132,6 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
         // printf("[ Data Cut ] imu time: %lf \n",
         // fast_livo::seconds(imu_buffer.front()->header.stamp));
       }
-      mtx_buffer.unlock();
-      sig_buffer.notify_all();
 
       *(meas.pcl_proc_cur) = *(meas.pcl_proc_next);
       PointCloudXYZI().swap(*meas.pcl_proc_next);
@@ -1112,7 +1145,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
       while (!lid_raw_data_buffer.empty())
       {
         if (lid_header_time_buffer.front() > img_capture_time) break;
-        auto pcl(lid_raw_data_buffer.front()->points);
+        const auto &pcl=lid_raw_data_buffer.front()->points;
         double frame_header_time(lid_header_time_buffer.front());
         float max_offs_time_ms = (m.lio_time - frame_header_time) * 1000.0f;
 
@@ -1156,7 +1189,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
       m.vio_time = img_capture_time;
       m.lio_time = meas.last_lio_update_time;
       m.img = img_buffer.front();
-      mtx_buffer.lock();
+      if (pipeline_) pipeline_->select(img_time_buffer.front());
       // while ((!imu_buffer.empty() && (imu_time < img_capture_time)))
       // {
       //   imu_time = fast_livo::seconds(imu_buffer.front()->header.stamp);
@@ -1168,8 +1201,6 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
       // }
       img_buffer.pop_front();
       img_time_buffer.pop_front();
-      mtx_buffer.unlock();
-      sig_buffer.notify_all();
       meas.measures.push_back(m);
       lidar_pushed = false; // after VIO update, the _lidar_frame_end_time will be refresh.
       // printf("[ Data Cut ] VIO process time: %lf \n", omp_get_wtime() - t0);
@@ -1199,11 +1230,8 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     }
     struct MeasureGroup m; // standard method to keep imu message.
     m.lio_time = meas.lidar_frame_end_time;
-    mtx_buffer.lock();
     lid_raw_data_buffer.pop_front();
     lid_header_time_buffer.pop_front();
-    mtx_buffer.unlock();
-    sig_buffer.notify_all();
     lidar_pushed = false; // sync one whole lidar scan.
     meas.lio_vio_flg = LO; // process lidar topic, so timestamp should be lidar scan end.
     meas.measures.push_back(m);

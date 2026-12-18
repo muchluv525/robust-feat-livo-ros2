@@ -1,0 +1,65 @@
+Panels:
+- Class: rviz_common/Displays
+  Name: Displays
+Visualization Manager:
+  Class: ''
+  Displays:
+  - Class: rviz_default_plugins/Grid
+    Name: Grid
+    Enabled: true
+    Cell Size: 1
+    Plane Cell Count: 40
+  - Class: rviz_default_plugins/PointCloud2
+    Name: Registered points
+    Enabled: true
+    Position Transformer: XYZ
+    Color Transformer: AxisColor
+    Axis: Z
+    Style: Points
+    Size (Pixels): 2
+    Decay Time: 30
+    Topic:
+      Value: /robustfeat_live/cloud_registered
+      Depth: 2
+      Reliability Policy: Reliable
+  - Class: rviz_default_plugins/Path
+    Name: Trajectory
+    Enabled: true
+    Color: 255; 204; 65
+    Line Style: Billboards
+    Line Width: 0.04
+    Topic:
+      Value: /robustfeat_live/path
+      Reliability Policy: Reliable
+      Depth: 2
+  - Class: rviz_default_plugins/Image
+    Name: Tracking image
+    Enabled: true
+    Topic:
+      Value: /robustfeat_live/rgb_img
+      Reliability Policy: Reliable
+      Depth: 2
+  - Class: rviz_default_plugins/Axes
+    Name: Body axes
+    Enabled: true
+    Reference Frame: aft_mapped
+    Length: 0.65
+    Radius: 0.035
+  Enabled: true
+  Global Options:
+    Fixed Frame: camera_init
+    Frame Rate: 15
+  Tools:
+  - Class: rviz_default_plugins/Interact
+  - Class: rviz_default_plugins/MoveCamera
+  - Class: rviz_default_plugins/Select
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 9
+      Pitch: 0.58
+      Yaw: 0.85
+      Target Frame: <Fixed Frame>
+Window Geometry:
+  Width: 1440
+  Height: 900

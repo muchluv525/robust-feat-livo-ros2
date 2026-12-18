@@ -100,33 +100,45 @@ Direct and ORB run without model files.
 
 ### Jetson live profile
 
-The Jetson deployment uses the low-latency CUDA XFeat profile. Start the
-camera and Livox drivers, then run the mapper from the deployment directory.
+The [Jetson scripts](deploy/jetson/) target the existing ROS 2 Humble installation
+under ~/robustfeat-ros2. They require the board's camera and dataset YAMLs,
+Livox workspace, model weights, CUDA ONNX Runtime and ws/install-gpu overlay.
+Copy the three scripts into that directory and config/robustfeat-live.rviz
+into its config directory. Keep the existing calibration files.
+
+With the drivers already running, start the mapper and open RViz in another terminal.
 
 ```bash
 cd ~/robustfeat-ros2
 ./run-live.sh cuda xfeat
+# In another terminal
+~/robustfeat-ros2/run-rviz.sh
 ```
 
-The deployment reads `config/dataset.yaml` for sensor topics and extrinsics,
-`config/camera.yaml` for intrinsics, and `config/features/xfeat.yaml` in the
-source package for XFeat settings. It uses `xfeat.top_k: 0` and a
-`common.camera_queue_limit` of 8. The live odometry topic is
-`/robustfeat_live/aft_mapped_to_init`. The site profile enables gravity
-alignment and initial forward-left-up heading alignment.
+The board-specific run_all.sh also starts the drivers, XRCE agent, SLAM-to-FMU
+bridge and flight controller nodes. The same script is installed as
+~/start_all_nodes_robustfeat.sh. It defaults to CUDA XFeat and requests every
+frame from the externally triggered 10 Hz camera. Use ~/stop_all_nodes.sh
+to stop the stack. Passing stop to the start script does not stop it.
 
-The mapper queues the decoded camera image directly and uses the same sensor
-synchronization and state estimation. Image and registered-cloud message
-conversion and path publication are skipped when those outputs have no
-subscribers. Subscribe with RViz when you need those outputs. Frequent
-synchronization warnings are throttled and detailed VIO traces use debug
-logging.
+The live CUDA XFeat profile exports XFEAT_PIPELINE=early. It receives sensors
+on a separate thread and extracts features asynchronously. The estimator
+consumes the result for the selected image in order. After the LiDAR update,
+the visual step can run without waiting for another scan. The next LiDAR
+update still checks IMU and scan coverage. This profile uses top_k 1024,
+scale 1.0, camera queue limit 8 and imu_rate_odom disabled. The odometry
+topic is /robustfeat_live/aft_mapped_to_init. RViz shows the path, tracking
+image, body axes and the last 30 seconds of registered clouds.
 
-In one 1× Jetson replay of 7,005 recorded sensor messages, the median
-sensor-to-publish latency went from 455.7 to 174.7 ms and P95 went from 891.4
-to 207.4 ms. The low-latency run produced 9.32 Hz odometry. Separate 1× replays
-of the candidate measured roughly 779–891 ms P95. A paced comparison that
-processed the same 76 pose timestamps produced identical logged poses.
+Three 10 Hz Jetson replays of rosbag2_2026_12_08-09_23_59 matched 1,200
+images to odometry in three 40-second windows starting at 3 seconds.
+Median image publication to local odometry receipt was 35.0–35.5 ms,
+P95 was 67.7–69.9 ms and the maximum was 79.5 ms. Cold startup reached
+148.9 ms. These measurements exclude capture and flight controller latency.
+Controlled replay matched 444 feature hashes and logged poses. With normal
+arrival timing, overlapping LiDAR packets can change scan cuts. Two runs
+differed by up to 1.15 m in position. This measures repeatability, not
+absolute accuracy.
 
 ### Standard ROS 2 launch
 

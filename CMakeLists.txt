@@ -69,6 +69,14 @@ target_include_directories(fastlivo_mapping PRIVATE
 target_link_libraries(fastlivo_mapping
   fast_livo_camera Eigen3::Eigen OpenMP::OpenMP_CXX Boost::thread
   ${PCL_LIBRARIES} ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
+# Optional CUDA host buffers. The inference worker reuses page-locked host input.
+find_path(XFEAT_CUDA_INCLUDE cuda_runtime_api.h HINTS /usr/local/cuda/include)
+find_library(XFEAT_CUDART cudart HINTS /usr/local/cuda/lib64)
+if(XFEAT_CUDA_INCLUDE AND XFEAT_CUDART)
+  target_compile_definitions(fastlivo_mapping PRIVATE XFEAT_PINNED_HOST)
+  target_include_directories(fastlivo_mapping PRIVATE "${XFEAT_CUDA_INCLUDE}")
+  target_link_libraries(fastlivo_mapping "${XFEAT_CUDART}")
+endif()
 ament_target_dependencies(fastlivo_mapping
   ament_index_cpp cv_bridge geometry_msgs livox_ros_driver2 nav_msgs pcl_conversions
   rclcpp sensor_msgs std_msgs tf2 tf2_ros visualization_msgs)

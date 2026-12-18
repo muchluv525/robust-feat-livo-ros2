@@ -1,4 +1,41 @@
 #include "xfeat_detector.h"
+#ifdef XFEAT_PINNED_HOST
+#include <cuda_runtime_api.h>
+#endif
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+// One working buffer per extraction thread. Fall back to ordinary RAM on unsupported devices.
+struct XFeatInputBuffer {
+    float *pinned=nullptr;
+    std::size_t capacity=0;
+    std::vector<float> cpu;
+    cv::Mat scaled, fp32;
+#ifdef XFEAT_PINNED_HOST
+    ~XFeatInputBuffer() { if (pinned) cudaFreeHost(pinned); }
+#endif
+    float *get(std::size_t n, bool cuda) {
+#ifdef XFEAT_PINNED_HOST
+        if (cuda && capacity<n) {
+            if (pinned) cudaFreeHost(pinned);
+            pinned=nullptr;
+            capacity=n;
+            const char *mode=std::getenv("XFEAT_PIPELINE");
+            if ((!mode || std::strcmp(mode,"pageable")!=0) &&
+                cudaMallocHost(reinterpret_cast<void**>(&pinned), n*sizeof(float))!=cudaSuccess)
+                pinned=nullptr;
+            printf("XFEAT_PINNED %d\n",int(pinned!=nullptr));
+        }
+        if (cuda && pinned) return pinned;
+#endif
+        cpu.resize(n);
+        return cpu.data();
+    }
+};
+thread_local XFeatInputBuffer inputStore;
+}
+
 #include <opencv2/imgproc.hpp>
 #include <opencv2/highgui.hpp>
 #include <memory>
@@ -57,10 +94,10 @@ void XFeatDetector::detectAndCompute(const cv::Mat& img,
     h_ = img.rows;
     w_ = img.cols;
 
-    std::vector<float> dst(IMG_CHANNEL * IMG_H * IMG_W);
+    float *dst=inputStore.get(IMG_CHANNEL * IMG_H * IMG_W,device_=="cuda" || device_=="gpu");
 
     auto [pts_f, desc_mat] = processOneFrameXFeat(
-        img, dst.data(),
+        img, dst,
         border_remove_, confidence_thresh_, true, dist_thresh_
     );
 
@@ -75,7 +112,7 @@ KeyPointAndDesc XFeatDetector::processOneFrameXFeat(const cv::Mat& inputImg, flo
                                                     bool alignCorners, int distThresh)
 {
     int origW = inputImg.cols, origH = inputImg.rows;
-    cv::Mat scaledImg;
+    cv::Mat &scaledImg=inputStore.scaled;
     cv::resize(inputImg, scaledImg, cv::Size(IMG_W, IMG_H), 0, 0, cv::INTER_CUBIC);
     
     // Convert BGR to RGB if needed (XFeat expects RGB)
@@ -84,15 +121,15 @@ KeyPointAndDesc XFeatDetector::processOneFrameXFeat(const cv::Mat& inputImg, flo
     }
     
     // Normalize to [0, 1] range
-    scaledImg.convertTo(scaledImg, CV_32F, 1.0/255.0);
+    scaledImg.convertTo(inputStore.fp32, CV_32F, 1.0/255.0);
     
     // Copy to dst buffer as planar CHW
     if (scaledImg.channels() == 3) {
         std::vector<cv::Mat> planes(3);
         for (int c = 0; c < 3; c++) planes[c] = cv::Mat(IMG_H, IMG_W, CV_32F, dst + c * IMG_H * IMG_W);
-        cv::split(scaledImg, planes);
+        cv::split(inputStore.fp32, planes);
     } else {
-        cv::Mat gray32 = scaledImg.channels() == 1 ? scaledImg : scaledImg.reshape(1, IMG_H);
+        cv::Mat gray32 = scaledImg.channels() == 1 ? inputStore.fp32 : inputStore.fp32.reshape(1, IMG_H);
         for (int c = 0; c < IMG_CHANNEL; c++) std::memcpy(dst + c * IMG_H * IMG_W, gray32.data, IMG_H * IMG_W * sizeof(float));
     }
 
@@ -129,60 +166,26 @@ KeyPointAndDesc XFeatDetector::processOneFrameXFeat(const cv::Mat& inputImg, flo
         //           << "), desc: (" << descShape[0] << ", " << descShape[1] 
         //           << "), score: (" << scoreShape[0] << ")" << std::endl;
         
-        // Debug score distribution
-        float minScore = scoreData[0], maxScore = scoreData[0];
-        for (int i = 1; i < scoreShape[0]; i++) {
-            minScore = std::min(minScore, scoreData[i]);
-            maxScore = std::max(maxScore, scoreData[i]);
-        }
-        // std::cout << "[DEBUG] Score range: [" << minScore << ", " << maxScore << "], threshold: " << confidenceThresh << std::endl;
-        
-        int numKeypoints = kptsShape[0];
-        int descDim = descShape[1];
-        
-        if (numKeypoints > 0 && descDim > 0) {
-            // Create keypoints using cv::Mat for proper indexing
-            cv::Mat kptsMat = cv::Mat(numKeypoints, 2, CV_32F, kptsData).clone();
-            
-            keyPoints.reserve(numKeypoints);
-            for (int i = 0; i < numKeypoints; i++) {
-                float x = kptsMat.at<float>(i, 0);
-                float y = kptsMat.at<float>(i, 1);
-                float score = scoreData[i];
-                
-                // Apply confidence threshold (더 낮게 설정하여 더 많은 feature 추출)
-                if (score >= confidenceThresh && x >= 0 && x < IMG_W && y >= 0 && y < IMG_H) {  // 0.015 → 0.001로 낮춤
-                    cv::KeyPoint kp(x, y, 1.0f, -1, score);
-                    keyPoints.push_back(kp);
+        const int count = static_cast<int>(kptsShape.at(0));
+        const int dim = static_cast<int>(descShape.at(1));
+        if (count>0 && dim>0) {
+            if (descShape.at(0)<count || scoreShape.at(0)<count || kptsShape.at(1)!=2)
+                throw std::runtime_error("unexpected XFeat output shape");
+            const int keep = top_k_>0 ? std::min(top_k_,count) : count;
+            keyPoints.reserve(keep);
+            descriptors.create(keep, dim, CV_32F);
+            // Preserve ONNX order, threshold, and first K valid rows.
+            for (int i=0; i<count && static_cast<int>(keyPoints.size())<keep; ++i) {
+                const float x=kptsData[2*i], y=kptsData[2*i+1], score=scoreData[i];
+                if (score>=confidenceThresh && x>=0 && x<IMG_W && y>=0 && y<IMG_H) {
+                    std::memcpy(descriptors.ptr<float>(keyPoints.size()), descData+size_t(i)*dim, dim*sizeof(float));
+                    keyPoints.emplace_back(x,y,1.0f,-1.0f,score);
                 }
             }
-            
-            // Create descriptors matrix only for valid keypoints
-            if (keyPoints.size() > 0) {
-                descriptors = cv::Mat(keyPoints.size(), descDim, CV_32F);
-                int validIdx = 0;
-                for (int i = 0; i < numKeypoints; i++) {
-                    float score = scoreData[i];
-                    float x = kptsMat.at<float>(i, 0), y = kptsMat.at<float>(i, 1);
-                    if (score >= confidenceThresh && x >= 0 && x < IMG_W && y >= 0 && y < IMG_H) {
-                        // Copy descriptor for this valid keypoint
-                        for (int j = 0; j < descDim; j++) {
-                            descriptors.at<float>(validIdx, j) = descData[i * descDim + j];
-                        }
-                        validIdx++;
-                    }
-                }
-            } else {
-                descriptors = cv::Mat();
-            }
-            // top_k: output is sorted by score
-            if (top_k_ > 0 && (int)keyPoints.size() > top_k_) {
-                keyPoints.resize(top_k_);
-                descriptors = descriptors.rowRange(0, top_k_).clone();
-            }
-            
-            std::cout << "[DEBUG] XFeat extracted " << keyPoints.size() << " keypoints and " 
-                      << descriptors.rows << "x" << descriptors.cols << " descriptors" << std::endl;
+            if (keyPoints.empty()) descriptors.release();
+            else if (int(keyPoints.size())<keep) descriptors=descriptors.rowRange(0,int(keyPoints.size()));
+            printf("[DEBUG] XFeat extracted %zu keypoints and %dx%d descriptors\n",
+                   keyPoints.size(),descriptors.rows,descriptors.cols);
         }
     } else {
         std::cout << "[WARNING] XFeat model output size < 3, got " << inferenceOutput.size() << std::endl;
@@ -263,9 +266,13 @@ std::vector<cv::DMatch> XFeatDetector::matchWithMNN(const std::vector<cv::KeyPoi
         for (int r = 0; r < b - a; r++) {
             const float* row = blk.data() + (size_t)r * n1;
             int bj = 0;
-            for (int j = 1; j < n1; j++) if (row[j] > row[bj]) bj = j;
-            nn12[a + r] = bj; best12[a + r] = row[bj];
-            for (int j = 0; j < n1; j++) if (row[j] > cb[j]) { cb[j] = row[j]; ci[j] = a + r; }
+            float best = row[0];
+            for (int j=0; j<n1; ++j) {
+                const float v = row[j];
+                if (v > best) { best = v; bj = j; }
+                if (v > cb[j]) { cb[j] = v; ci[j] = a + r; }
+            }
+            nn12[a+r] = bj; best12[a+r] = best;
         }
     }
     for (int t = 0; t < T; t++)

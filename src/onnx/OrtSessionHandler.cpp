@@ -120,6 +120,9 @@ class OrtSessionHandler::OrtSessionHandlerIml
     std::string m_modelPath;
 
     mutable Ort::Session m_session;
+    // Keep returned float pointers alive until the next inference on this session.
+    mutable std::vector<Ort::Value> live_outputs_;
+    mutable std::unique_ptr<Ort::IoBinding> binding_;
     Ort::Env m_env;
     Ort::AllocatorWithDefaultOptions m_ortAllocator;
 
@@ -336,67 +339,24 @@ OrtSessionHandler::OrtSessionHandlerIml::operator()(const std::vector<float*>& i
     }
 
 
-    // Check m_inputNodeNames
-
-    std::vector<Ort::AllocatedStringPtr> allocInputNames;
-    allocInputNames.reserve(m_numInputs);
-
-    std::vector<const char*> m_inputNodeNames;
-    m_inputNodeNames.reserve(m_numInputs);
-
-    for (size_t i = 0; i < m_numInputs; ++i) {
-        auto namePtr = m_session.GetInputNameAllocated(i, m_ortAllocator);      // :contentReference[oaicite:0]{index=0}
-        m_inputNodeNames.push_back(namePtr.get());   // C 스타일 포인터 저장
-        allocInputNames.push_back(std::move(namePtr)); // AllocatedStringPtr 저장 (메모리 해제 방지)
+    // Names are already copied at model load. Keep the binding and allow dynamic output shapes.
+    auto host=Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    if (!binding_) binding_=std::make_unique<Ort::IoBinding>(m_session);
+    auto &io=*binding_;
+    io.ClearBoundInputs();
+    io.ClearBoundOutputs();
+    live_outputs_.clear();
+    std::vector<Ort::Value> tensors;
+    tensors.reserve(m_numInputs);
+    for (size_t i=0; i<m_numInputs; ++i) {
+        tensors.emplace_back(Ort::Value::CreateTensor<float>(
+            host,inputData[i],m_inputTensorSizes[i],m_inputShapes[i].data(),m_inputShapes[i].size()));
+        io.BindInput(m_inputNodeNames[i],tensors.back());
     }
-
-    
-
-    Ort::MemoryInfo memoryInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-
-    std::vector<Ort::Value> inputTensors;
-    inputTensors.reserve(m_numInputs);
-
-    for (int i = 0; i < m_numInputs; ++i) {
-        inputTensors.emplace_back(std::move(
-            Ort::Value::CreateTensor<float>(memoryInfo, const_cast<float*>(inputData[i]), m_inputTensorSizes[i],
-                                            m_inputShapes[i].data(), m_inputShapes[i].size())));
-    }
-
-    //------ Run the session with iobinding ------//
-    Ort::IoBinding io_binding{m_session};
-
-    for (size_t i = 0; i < m_numInputs; ++i) {
-        io_binding.BindInput(
-            m_inputNodeNames[i],
-            inputTensors[i]);
-    }
-
-    size_t numOutputs = m_session.GetOutputCount();
-    std::vector<Ort::AllocatedStringPtr> allocOutputNames;
-    std::vector<const char*> m_outputNodeNames;
-    allocOutputNames.reserve(numOutputs);
-    m_outputNodeNames.reserve(numOutputs);
-    for (size_t i = 0; i < numOutputs; ++i) {
-        auto namePtr = m_session.GetOutputNameAllocated(i, m_ortAllocator);
-        m_outputNodeNames.push_back(namePtr.get());
-        allocOutputNames.push_back(std::move(namePtr));
-        io_binding.BindOutput(m_outputNodeNames[i], memoryInfo);
-    }
-
-
-    m_session.Run(Ort::RunOptions{nullptr}, io_binding);
-
-    auto outputTensors = io_binding.GetOutputValues();
-
-    //-----------------------------------------
-    // Ort::RunOptions runOptions;
-    // runOptions.AddConfigEntry("memory.enable_memory_arena_shrinkage", "gpu:0");
-
-
-    // auto outputTensors = m_session.Run(runOptions, m_inputNodeNames.data(), inputTensors.data(),
-    //                                    m_numInputs, m_outputNodeNames.data(), m_numOutputs);
-
+    for (size_t i=0; i<m_numOutputs; ++i) io.BindOutput(m_outputNodeNames[i],host);
+    m_session.Run(Ort::RunOptions{nullptr},io);
+    live_outputs_=io.GetOutputValues();
+    auto &outputTensors=live_outputs_;
     assert(outputTensors.size() == m_numOutputs);
     std::vector<DataOutputType> outputData;
     outputData.reserve(m_numOutputs);

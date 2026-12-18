@@ -1082,7 +1082,7 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
                   auto test_rot = ftr->T_f_w_.rotation_matrix();
                   
                   // If all checks pass, add to database
-                  map_descriptor_list.push_back(ftr->descriptor_.clone());  // Clone to ensure data ownership
+                  map_descriptor_list.push_back(ftr->descriptor_); // Read-only through concatenation on the estimator thread
                   descriptor_to_point.push_back(pt);
                   descriptor_to_index.push_back(index);
 
@@ -1129,13 +1129,18 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
   cv::Mat map_descriptors;
   if (!map_descriptor_list.empty()) {
     // Properly concatenate all descriptors into a single Mat
-    cv::vconcat(map_descriptor_list, map_descriptors);
-    printf("[ VIO ] Descriptor database size: %d\n", map_descriptors.rows);
+    // Keep the original point order and mt19937 permutation. Only pack sampled rows.
+    const bool compact = feature_type_ == fast_livo2::FeatureType::XFEAT &&
+        map_descriptor_size > 0 && map_descriptor_list.size() > size_t(map_descriptor_size) &&
+        std::all_of(map_descriptor_list.begin(), map_descriptor_list.end(), [](const cv::Mat &d) { return d.rows == 1; });
+    if (!compact) cv::vconcat(map_descriptor_list, map_descriptors);
+    const int db_rows = compact ? static_cast<int>(map_descriptor_list.size()) : map_descriptors.rows;
+    printf("[ VIO ] Descriptor database size: %d\n", db_rows);
     // printf("[ VIO ] map_keypoints.size() = %zu, map_descriptor_list.size() = %zu\n", map_keypoints.size(), map_descriptor_list.size());
-    if (map_descriptors.rows > map_descriptor_size) {
+    if (db_rows > map_descriptor_size) {
       
         // Generate shuffled indices with fixed seed for reproducibility
-        std::vector<int> indices(map_descriptors.rows);
+        std::vector<int> indices(db_rows);
         std::iota(indices.begin(), indices.end(), 0);
         // Use deterministic shuffle with fixed seed
         std::mt19937 rng(42);  // Fixed seed for reproducibility
@@ -1149,10 +1154,10 @@ void VIOManager::retrieveWithDescriptors(cv::Mat img, vector<pointWithVar> &pg,
 
         for (int i = 0; i < map_descriptor_size; ++i) {
             int idx = indices[i];
-            sampled_descriptors.push_back(map_descriptors.row(idx));
+            sampled_descriptors.push_back(compact ? map_descriptor_list[idx] : map_descriptors.row(idx));
             sampled_keypoints.push_back(map_keypoints[idx]);
             // If you use descriptor_to_point and descriptor_to_index, sample them too:
-            if (descriptor_to_point.size() == map_descriptors.rows) {
+            if (descriptor_to_point.size() == db_rows) {
                 sampled_descriptor_to_point.push_back(descriptor_to_point[idx]);
                 sampled_descriptor_to_index.push_back(descriptor_to_index[idx]);
             }
@@ -3080,8 +3085,9 @@ void VIOManager::dumpDataForColmap()
   cnt++;
 }
 
-void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &feat_map, double img_time)
+void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &feat_map, double img_time, bool prepared)
 {
+  const double visual_begin = omp_get_wtime();
   if (width != img.cols || height != img.rows)
   {
     if (img.empty()) printf("[ VIO ] Empty Image!\n");
@@ -3098,8 +3104,11 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unor
   new_frame_.reset(new Frame(cam, img));
   updateFrameState(*state);
 
-  // Phase 2.1: Centralized Feature Detection
-  if (use_hybrid_mode_ && feature_detector_) {
+  if (prepared) {
+    // Keypoints and descriptors were moved in for this exact image.
+    if (!use_hybrid_mode_ || feature_type_ != fast_livo2::FeatureType::XFEAT)
+      throw std::logic_error("unexpected prepared image");
+  } else if (use_hybrid_mode_ && feature_detector_) {
     // Clear previous frame's features
     current_keypoints_.clear();
     current_descriptors_ = cv::Mat();
@@ -3157,6 +3166,21 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unor
   double t1 = omp_get_wtime();
 
 
+  if (std::getenv("ROBUSTFEAT_COMPARE_FEATURES")) {
+    std::uint64_t hash = 14695981039346656037ULL;
+    const auto append = [&hash](const void *data, std::size_t size) {
+      const auto *bytes = static_cast<const unsigned char *>(data);
+      for (std::size_t n = 0; n < size; ++n) hash = (hash ^ bytes[n]) * 1099511628211ULL;
+    };
+    for (const auto &keypoint : current_keypoints_) {
+      append(&keypoint.pt.x, sizeof(float)); append(&keypoint.pt.y, sizeof(float));
+      append(&keypoint.response, sizeof(float));
+    }
+    for (int row = 0; row < current_descriptors_.rows; ++row)
+      append(current_descriptors_.ptr(row), current_descriptors_.cols * current_descriptors_.elemSize());
+    printf("XFEAT_TEST_HASH %.8f %zu %016llx\n", img_time, current_keypoints_.size(),
+           static_cast<unsigned long long>(hash));
+  }
   retrieveFromVisualSparseMap(img, pg, feat_map);
 
   double t2 = omp_get_wtime();
@@ -3182,6 +3206,7 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unor
   updateReferencePatch(feat_map);
 
   double t7 = omp_get_wtime();
+  printf("XFEAT_TEST_VISUAL_MS %.3f\n", (t7 - visual_begin)*1000.0);
   
   if(colmap_output_en)  dumpDataForColmap();
 

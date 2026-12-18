@@ -24,7 +24,7 @@ matching:
   hamming_threshold: 60    # For binary descriptors (ORB)
   l2_threshold: 0.3        # For floating point descriptors (SIFT, SURF)
   ratio_test: 0.8          # Lowe's ratio te아니st threshold
-  cross_check: true        # Enable cross-check validation 
+  cross_check: true        # Enable cross-check validation
 
 # LightGlue
 lightglue:
@@ -52,7 +52,7 @@ superglue:
 
 # XFeat
 xfeat:
-  top_k: 0
+  top_k: 1024
   extractor_path: "weights/xfeat.onnx"
   matcher_path: "weights/xfeat_matcher.onnx"
   device: "cuda"

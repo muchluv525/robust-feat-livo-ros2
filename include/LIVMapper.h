@@ -23,6 +23,7 @@ which is included as part of this source code package.
 #include <nav_msgs/msg/path.hpp>
 #include <filesystem> 
 
+class XFeatPipeline;
 class LIVMapper
 {
 public:
@@ -195,6 +196,7 @@ public:
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr mavros_pose_publisher;
   rclcpp::TimerBase::SharedPtr imu_prop_timer;
 
+  std::unique_ptr<XFeatPipeline> pipeline_;
   int frame_num = 0;
   double aver_time_consu = 0;
   double aver_time_icp = 0;
